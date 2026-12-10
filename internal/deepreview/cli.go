@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"golang.org/x/term"
 )
@@ -36,7 +37,37 @@ const (
 	defaultReviewMaxRestarts   = 1
 )
 
+type commandParseOptions struct {
+	name            string
+	helpText        func() string
+	allowReviewOnly bool
+}
+
 func ParseReviewArgs(args []string, now time.Time) (ParsedArgs, error) {
+	return parseCommandArgs(args, now, commandParseOptions{
+		name:            "review",
+		helpText:        ReviewHelpText,
+		allowReviewOnly: true,
+	})
+}
+
+func parseDoctorArgs(args []string, now time.Time) (ParsedArgs, error) {
+	return parseCommandArgs(args, now, commandParseOptions{
+		name:            "doctor",
+		helpText:        DoctorHelpText,
+		allowReviewOnly: false,
+	})
+}
+
+func parseDryRunArgs(args []string, now time.Time) (ParsedArgs, error) {
+	return parseCommandArgs(args, now, commandParseOptions{
+		name:            "dry-run",
+		helpText:        DryRunHelpText,
+		allowReviewOnly: false,
+	})
+}
+
+func parseCommandArgs(args []string, now time.Time, opts commandParseOptions) (ParsedArgs, error) {
 	var repoFromPrefix string
 	flagArgs := args
 	if len(args) > 0 && args[0] != "" && args[0][0] != '-' {
@@ -44,10 +75,10 @@ func ParseReviewArgs(args []string, now time.Time) (ParsedArgs, error) {
 		flagArgs = args[1:]
 	}
 
-	fs := flag.NewFlagSet("review", flag.ContinueOnError)
+	fs := flag.NewFlagSet(opts.name, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
-		fmt.Fprint(os.Stderr, ReviewHelpText())
+		fmt.Fprint(os.Stderr, opts.helpText())
 	}
 
 	sourceBranch := fs.String("source-branch", "", "source branch to review")
@@ -55,12 +86,27 @@ func ParseReviewArgs(args []string, now time.Time) (ParsedArgs, error) {
 	maxRounds := fs.Int("max-rounds", defaultMaxRounds, "max rounds")
 	mode := fs.String("mode", ModePR, "delivery mode")
 	yolo := fs.Bool("yolo", false, "alias for --mode yolo")
-	noTUI := fs.Bool("no-tui", false, "disable terminal UI")
 	trustRepo := fs.Bool("trust-repo", false, "run repository code with operator privileges")
-	retainRawLogs := fs.Bool("retain-raw-logs", false, "keep raw Codex stdout and stderr logs")
+	var noTUI *bool
+	var retainRawLogs *bool
+	if opts.allowReviewOnly {
+		noTUI = fs.Bool("no-tui", false, "disable terminal UI")
+		retainRawLogs = fs.Bool("retain-raw-logs", false, "keep raw Codex stdout and stderr logs")
+	}
 
 	if err := fs.Parse(flagArgs); err != nil {
 		return ParsedArgs{}, err
+	}
+	sourceBranchSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "source-branch" {
+			sourceBranchSet = true
+		}
+	})
+	if sourceBranchSet {
+		if err := validateExplicitSourceBranch(*sourceBranch); err != nil {
+			return ParsedArgs{}, err
+		}
 	}
 	repo := strings.TrimSpace(repoFromPrefix)
 	remaining := fs.Args()
@@ -126,6 +172,15 @@ func ParseReviewArgs(args []string, now time.Time) (ParsedArgs, error) {
 		return ParsedArgs{}, err
 	}
 
+	noTUIVal := false
+	if noTUI != nil {
+		noTUIVal = *noTUI
+	}
+	retainRawLogsVal := false
+	if retainRawLogs != nil {
+		retainRawLogsVal = *retainRawLogs
+	}
+
 	cfg := ReviewConfig{
 		Repo:                resolvedRepo,
 		SourceBranch:        resolvedBranch,
@@ -136,7 +191,7 @@ func ParseReviewArgs(args []string, now time.Time) (ParsedArgs, error) {
 		ReviewMaxRestarts:   reviewMaxRestarts,
 		Mode:                finalMode,
 		TrustRepo:           *trustRepo,
-		RetainRawLogs:       *retainRawLogs,
+		RetainRawLogs:       retainRawLogsVal,
 		WorkspaceRoot:       workspaceRoot,
 		RunID:               runID,
 		GitBin:              gitBin,
@@ -148,7 +203,22 @@ func ParseReviewArgs(args []string, now time.Time) (ParsedArgs, error) {
 		ReviewActivityPoll:  reviewActivityPoll,
 	}
 
-	return ParsedArgs{Config: cfg, NoTUI: *noTUI}, nil
+	return ParsedArgs{Config: cfg, NoTUI: noTUIVal}, nil
+}
+
+func validateExplicitSourceBranch(raw string) error {
+	if raw == "" {
+		return NewDeepReviewError("--source-branch must not be empty")
+	}
+	if strings.HasPrefix(raw, "-") {
+		return NewDeepReviewError("--source-branch must not start with '-': %q", raw)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == ':' {
+			return NewDeepReviewError("--source-branch contains invalid character: %q", raw)
+		}
+	}
+	return nil
 }
 func durationFromSeconds(name string, seconds int) (time.Duration, error) {
 	if seconds < 0 {
@@ -280,8 +350,11 @@ _deepreview_completion() {
     completion)
       COMPREPLY=( $(compgen -W "bash zsh" -- "${cur}") )
       ;;
-    review|doctor|dry-run)
-      COMPREPLY=( $(compgen -W "--source-branch --concurrency --max-rounds --mode --yolo --no-tui --trust-repo --retain-raw-logs" -- "${cur}") )
+    review)
+      COMPREPLY=( $(compgen -W "--source-branch --concurrency --max-rounds --mode --yolo --no-tui --trust-repo --retain-raw-logs --help" -- "${cur}") )
+      ;;
+    doctor|dry-run)
+      COMPREPLY=( $(compgen -W "--source-branch --concurrency --max-rounds --mode --yolo --trust-repo --help" -- "${cur}") )
       ;;
     *)
       COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
@@ -309,8 +382,11 @@ _deepreview() {
     completion)
       _values 'shell' bash zsh
       ;;
-    review|doctor|dry-run)
-      _values 'flag' --source-branch --concurrency --max-rounds --mode --yolo --no-tui --trust-repo --retain-raw-logs
+    review)
+      _values 'flag' --source-branch --concurrency --max-rounds --mode --yolo --no-tui --trust-repo --retain-raw-logs --help
+      ;;
+    doctor|dry-run)
+      _values 'flag' --source-branch --concurrency --max-rounds --mode --yolo --trust-repo --help
       ;;
   esac
 }

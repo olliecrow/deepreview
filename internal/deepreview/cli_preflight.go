@@ -23,7 +23,7 @@ func runDoctorCommand(args []string) int {
 		return 0
 	}
 
-	parsed, err := ParseReviewArgs(args, time.Now())
+	parsed, err := parseDoctorArgs(args, time.Now())
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -266,7 +266,7 @@ func runDryRunCommand(args []string) int {
 		return 0
 	}
 
-	parsed, err := ParseReviewArgs(args, time.Now())
+	parsed, err := parseDryRunArgs(args, time.Now())
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0

@@ -1573,3 +1573,101 @@ func TestReadCompletionReviewSnapshotSortsRoundsNumerically(t *testing.T) {
 		t.Fatalf("expected round 100 to sort last, got %+v", snapshot.FinalStatus)
 	}
 }
+
+func TestDoctorAndDryRunHelpWithPositionalRepoPrintsScopedHelp(t *testing.T) {
+	code, stdout, stderr := captureCommandOutput(t, func() int {
+		return RunCLI([]string{"doctor", "owner/repo", "--help"})
+	})
+	if code != 0 {
+		t.Fatalf("expected exit 0 for doctor positional --help, got %d (stderr=%q)", code, stderr)
+	}
+	combined := stdout + stderr
+	if !strings.Contains(combined, "deepreview doctor") || strings.Contains(combined, "deepreview review\n") {
+		t.Fatalf("expected DoctorHelpText for doctor positional --help, got stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	code, stdout, stderr = captureCommandOutput(t, func() int {
+		return RunCLI([]string{"dry-run", "owner/repo", "--help"})
+	})
+	if code != 0 {
+		t.Fatalf("expected exit 0 for dry-run positional --help, got %d (stderr=%q)", code, stderr)
+	}
+	combined = stdout + stderr
+	if !strings.Contains(combined, "deepreview dry-run") || strings.Contains(combined, "deepreview review\n") {
+		t.Fatalf("expected DryRunHelpText for dry-run positional --help, got stdout=%q stderr=%q", stdout, stderr)
+	}
+}
+
+func TestDoctorAndDryRunRejectReviewOnlyFlags(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	for _, flagName := range []string{"--no-tui", "--retain-raw-logs"} {
+		if _, err := parseDoctorArgs([]string{"owner/repo", "--source-branch", "main", flagName}, now); err == nil {
+			t.Fatalf("expected doctor to reject %s", flagName)
+		}
+		if _, err := parseDryRunArgs([]string{"owner/repo", "--source-branch", "main", flagName}, now); err == nil {
+			t.Fatalf("expected dry-run to reject %s", flagName)
+		}
+		if _, err := ParseReviewArgs([]string{"owner/repo", "--source-branch", "main", flagName}, now); err != nil {
+			t.Fatalf("expected review to accept %s, got %v", flagName, err)
+		}
+	}
+}
+
+func TestParseArgsRejectsInvalidExplicitSourceBranch(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	invalid := []string{
+		"",
+		"-main",
+		"feature branch",
+		"feature\tbranch",
+		"feature\nbranch",
+		"feature:branch",
+		" main",
+		"main ",
+		"feature\x00branch",
+	}
+	for _, branch := range invalid {
+		if _, err := ParseReviewArgs([]string{"owner/repo", "--source-branch", branch}, now); err == nil {
+			t.Fatalf("expected review to reject --source-branch %q", branch)
+		}
+		if _, err := parseDoctorArgs([]string{"owner/repo", "--source-branch", branch}, now); err == nil {
+			t.Fatalf("expected doctor to reject --source-branch %q", branch)
+		}
+		if _, err := parseDryRunArgs([]string{"owner/repo", "--source-branch", branch}, now); err == nil {
+			t.Fatalf("expected dry-run to reject --source-branch %q", branch)
+		}
+	}
+	if _, err := ParseReviewArgs([]string{"owner/repo", "--source-branch", "feature/valid_branch-1.2"}, now); err != nil {
+		t.Fatalf("expected valid branch to pass, got %v", err)
+	}
+}
+
+func TestCompletionScriptScopesFlagsPerCommand(t *testing.T) {
+	reviewFlags := "--source-branch --concurrency --max-rounds --mode --yolo --no-tui --trust-repo --retain-raw-logs --help"
+	preflightFlags := "--source-branch --concurrency --max-rounds --mode --yolo --trust-repo --help"
+
+	for _, shell := range []string{"bash", "zsh"} {
+		script, err := completionScript(shell)
+		if err != nil {
+			t.Fatalf("completionScript(%q) failed: %v", shell, err)
+		}
+		if !strings.Contains(script, "review)\n") {
+			t.Fatalf("%s completion missing dedicated review case:\n%s", shell, script)
+		}
+		if !strings.Contains(script, "doctor|dry-run)\n") {
+			t.Fatalf("%s completion missing doctor|dry-run case:\n%s", shell, script)
+		}
+		if !strings.Contains(script, reviewFlags) {
+			t.Fatalf("%s completion missing review flags %q:\n%s", shell, reviewFlags, script)
+		}
+		if !strings.Contains(script, preflightFlags) {
+			t.Fatalf("%s completion missing doctor|dry-run flags %q:\n%s", shell, preflightFlags, script)
+		}
+		idx := strings.Index(script, "doctor|dry-run)")
+		end := strings.Index(script[idx:], ";;")
+		section := script[idx : idx+end]
+		if strings.Contains(section, "--no-tui") || strings.Contains(section, "--retain-raw-logs") {
+			t.Fatalf("%s completion doctor|dry-run section should omit review-only flags:\n%s", shell, section)
+		}
+	}
+}
