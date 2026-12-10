@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -165,19 +166,41 @@ func (c *CodexRunner) RunPromptWithHooks(cwd, prompt string, ctx *CodexContext, 
 	}
 	var stdoutFile io.WriteCloser = discardWriteCloser{}
 	var stderrFile io.WriteCloser = discardWriteCloser{}
+	var openedStdout, openedStderr io.WriteCloser
+	closeLogFiles := func() error {
+		var closeErr error
+		if openedStdout != nil {
+			err := openedStdout.Close()
+			openedStdout = nil
+			if err != nil {
+				closeErr = WrapDeepReviewError("codex log write failed: %w", err)
+			}
+		}
+		if openedStderr != nil {
+			err := openedStderr.Close()
+			openedStderr = nil
+			if err != nil && closeErr == nil {
+				closeErr = WrapDeepReviewError("codex log write failed: %w", err)
+			}
+		}
+		return closeErr
+	}
+	defer func() {
+		_ = closeLogFiles()
+	}()
 	if c.RetainRawLogs {
-		openedStdout, err := openPromptLogFile(stdoutPath)
+		stdout, err := openPromptLogFile(stdoutPath)
 		if err != nil {
 			return CodexRunResult{}, err
 		}
-		defer openedStdout.Close()
-		stdoutFile = openedStdout
-		openedStderr, err := openPromptLogFile(stderrPath)
+		openedStdout = stdout
+		stdoutFile = stdout
+		stderr, err := openPromptLogFile(stderrPath)
 		if err != nil {
 			return CodexRunResult{}, err
 		}
-		defer openedStderr.Close()
-		stderrFile = openedStderr
+		openedStderr = stderr
+		stderrFile = stderr
 	}
 
 	parser := &codexEventParser{}
@@ -242,17 +265,53 @@ func (c *CodexRunner) RunPromptWithHooks(cwd, prompt string, ctx *CodexContext, 
 		profileModeErr = chmodRegularPrivateFile(selectedProfilePath)
 	}
 	streamMu.Lock()
-	if streamErr == nil {
-		streamErr = parser.finish()
+	stdoutFile = discardWriteCloser{}
+	stderrFile = discardWriteCloser{}
+	closeErr := closeLogFiles()
+	if streamErr == nil && closeErr != nil {
+		streamErr = closeErr
 	}
 	capturedStreamErr := streamErr
+	finishErr := parser.finish()
 	threadID := parser.threadID
 	streamMu.Unlock()
+
+	if err != nil {
+		var cmdErr *CommandExecutionError
+		isCmdErr := errors.As(err, &cmdErr)
+		internalAbortOnly := capturedStreamErr != nil &&
+			parentCtx.Err() == nil &&
+			isCmdErr && cmdErr.Canceled && !cmdErr.TimedOut
+		if internalAbortOnly {
+			var parseErr *codexEventParseError
+			if completed.ReturnCode > 0 && errors.As(capturedStreamErr, &parseErr) {
+				exitErr := &CommandExecutionError{
+					Message:  "command failed: " + strings.Join(command, " "),
+					Command:  command,
+					Code:     completed.ReturnCode,
+					Stdout:   completed.Stdout,
+					Stderr:   completed.Stderr,
+					TimedOut: false,
+					Canceled: false,
+				}
+				return CodexRunResult{}, WrapDeepReviewError("%w (codex stdout parse diagnostic: %s)", exitErr, capturedStreamErr.Error())
+			}
+			return CodexRunResult{}, capturedStreamErr
+		}
+		diagErr := capturedStreamErr
+		if diagErr == nil {
+			diagErr = finishErr
+		}
+		if diagErr != nil {
+			return CodexRunResult{}, WrapDeepReviewError("%w (codex stdout parse diagnostic: %s)", err, diagErr.Error())
+		}
+		return CodexRunResult{}, err
+	}
 	if capturedStreamErr != nil {
 		return CodexRunResult{}, capturedStreamErr
 	}
-	if err != nil {
-		return CodexRunResult{}, err
+	if finishErr != nil {
+		return CodexRunResult{}, finishErr
 	}
 	if profileModeErr != nil {
 		return CodexRunResult{}, profileModeErr
@@ -297,6 +356,22 @@ func withEnvOverride(base []string, key, value string) []string {
 	return env
 }
 
+type codexEventParseError struct {
+	cause error
+}
+
+func (e *codexEventParseError) Error() string {
+	return "failed parsing codex event json: " + e.cause.Error()
+}
+
+func (e *codexEventParseError) Unwrap() error {
+	return e.cause
+}
+
+func (e *codexEventParseError) Is(target error) bool {
+	return target == ErrDeepReview
+}
+
 type codexEventParser struct {
 	pending  []byte
 	threadID string
@@ -307,24 +382,45 @@ func (p *codexEventParser) push(chunk []byte) error {
 		return nil
 	}
 	p.pending = append(p.pending, chunk...)
+	remaining := p.pending
+	var parseErr error
 	for {
-		idx := bytes.IndexByte(p.pending, '\n')
+		idx := bytes.IndexByte(remaining, '\n')
 		if idx < 0 {
-			if len(p.pending) > maxCodexEventBytes {
+			if len(remaining) > maxCodexEventBytes {
 				p.pending = nil
 				return NewDeepReviewError("codex event exceeds %d bytes", maxCodexEventBytes)
 			}
-			return nil
+			break
 		}
-		line := p.pending[:idx]
-		p.pending = append([]byte(nil), p.pending[idx+1:]...)
+		line := remaining[:idx]
+		remaining = remaining[idx+1:]
 		if len(line) > maxCodexEventBytes {
-			return NewDeepReviewError("codex event exceeds %d bytes", maxCodexEventBytes)
+			parseErr = NewDeepReviewError("codex event exceeds %d bytes", maxCodexEventBytes)
+			break
 		}
 		if err := p.consumeLine(line); err != nil {
-			return err
+			parseErr = err
+			break
 		}
 	}
+	if len(remaining) == 0 {
+		if cap(p.pending) > 64<<10 {
+			p.pending = nil
+		} else {
+			p.pending = p.pending[:0]
+		}
+	} else if len(remaining) < len(p.pending) {
+		n := copy(p.pending, remaining)
+		p.pending = p.pending[:n]
+	}
+	if parseErr != nil {
+		if len(p.pending) > maxCodexEventBytes {
+			p.pending = nil
+		}
+		return parseErr
+	}
+	return nil
 }
 
 func (p *codexEventParser) finish() error {
@@ -348,7 +444,7 @@ func (p *codexEventParser) consumeLine(line []byte) error {
 	}
 	var event map[string]any
 	if err := json.Unmarshal(trimmed, &event); err != nil {
-		return NewDeepReviewError("failed parsing codex event json: %v", err)
+		return &codexEventParseError{cause: err}
 	}
 	eventType, _ := event["type"].(string)
 	if eventType == "thread.started" {

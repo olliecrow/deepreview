@@ -2,6 +2,7 @@ package deepreview
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -528,6 +529,157 @@ func (failingLogWriter) Write([]byte) (int, error) {
 }
 
 func (failingLogWriter) Close() error { return nil }
+
+type failingCloseLogWriter struct {
+	failClose bool
+}
+
+func (failingCloseLogWriter) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func (w failingCloseLogWriter) Close() error {
+	if w.failClose {
+		return errors.New("close flush failed")
+	}
+	return nil
+}
+
+func TestCodexRunPromptCanceledMidJSONLinePreservesCancelError(t *testing.T) {
+	dir := t.TempDir()
+	readyFile := filepath.Join(dir, "ready")
+	script := "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf '{\"type\":\"thread.st'\nprintf 'ok' > " + shellSingleQuote(readyFile) + "\nexec /bin/sleep 30\n"
+	runner, prefix := fakeCodexRunner(t, script)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(readyFile); err == nil {
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+
+	_, err := runner.RunPromptWithHooks(t.TempDir(), "hello", nil, prefix, &CodexRunHooks{Context: ctx})
+	if err == nil {
+		t.Fatal("expected cancel error, got nil")
+	}
+	var cmdErr *CommandExecutionError
+	if !errors.As(err, &cmdErr) || !cmdErr.Canceled {
+		t.Fatalf("expected canceled CommandExecutionError, got %v", err)
+	}
+	if !isInterruptError(err) {
+		t.Fatalf("expected isInterruptError(err) to be true, got %v", err)
+	}
+}
+
+func TestCodexRunPromptNonZeroExitWithNonJSONStdoutPreservesExitError(t *testing.T) {
+	cases := []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "no trailing newline",
+			script: "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fatal stderr detail' >&2\nprintf 'plain non-json error'\nexit 7\n",
+		},
+		{
+			name:   "with trailing newline",
+			script: "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'fatal stderr detail' >&2\nprintf 'plain non-json error\\n'\nexit 7\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, prefix := fakeCodexRunner(t, tc.script)
+			_, err := runner.RunPrompt(t.TempDir(), "hello", nil, prefix)
+			if err == nil {
+				t.Fatal("expected non-zero exit error, got nil")
+			}
+			var cmdErr *CommandExecutionError
+			if !errors.As(err, &cmdErr) {
+				t.Fatalf("expected CommandExecutionError, got %v", err)
+			}
+			if cmdErr.Canceled || cmdErr.TimedOut {
+				t.Fatalf("expected plain exit error, got %+v", cmdErr)
+			}
+			if cmdErr.Code != 7 {
+				t.Fatalf("expected exit code 7, got %d (%v)", cmdErr.Code, err)
+			}
+			if !strings.Contains(cmdErr.Stderr, "fatal stderr detail") {
+				t.Fatalf("expected stderr to be preserved, got %q", cmdErr.Stderr)
+			}
+			if !strings.Contains(err.Error(), "codex stdout parse diagnostic") {
+				t.Fatalf("expected parse diagnostic context in error message, got %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestCodexRunPromptTimedOutMidJSONLinePreservesTimeoutError(t *testing.T) {
+	script := "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf '{\"type\":\"thread.st'\nexec /bin/sleep 30\n"
+	runner, prefix := fakeCodexRunner(t, script)
+	runner.Timeout = 200 * time.Millisecond
+
+	_, err := runner.RunPrompt(t.TempDir(), "hello", nil, prefix)
+	if err == nil {
+		t.Fatal("expected timeout error, got nil")
+	}
+	var cmdErr *CommandExecutionError
+	if !errors.As(err, &cmdErr) || !cmdErr.TimedOut {
+		t.Fatalf("expected timed-out CommandExecutionError, got %v", err)
+	}
+	if cmdErr.Canceled {
+		t.Fatalf("timeout must not be classified as canceled: %+v", cmdErr)
+	}
+}
+
+func TestCodexEventParserMultiEventSingleChunk(t *testing.T) {
+	parser := &codexEventParser{}
+	chunk := strings.Join([]string{
+		`{"type":"progress","step":1}`,
+		`{"type":"thread.started","thread_id":"thread-multi"}`,
+		`{"type":"item.completed","item":{"type":"agent_message","text":"done"}}`,
+		`{"type":"trail`,
+	}, "\n")
+	if err := parser.push([]byte(chunk)); err != nil {
+		t.Fatalf("push multi-event chunk: %v", err)
+	}
+	if parser.threadID != "thread-multi" {
+		t.Fatalf("expected thread-multi, got %q", parser.threadID)
+	}
+	if string(parser.pending) != `{"type":"trail` {
+		t.Fatalf("unexpected compacted pending tail: %q", string(parser.pending))
+	}
+	if err := parser.push([]byte(`ing"}` + "\n")); err != nil {
+		t.Fatalf("push final tail: %v", err)
+	}
+	if len(parser.pending) != 0 {
+		t.Fatalf("expected empty pending buffer, got %q", string(parser.pending))
+	}
+	if err := parser.finish(); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+}
+
+func TestCodexRunPromptReportsLogCloseFailure(t *testing.T) {
+	script := "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-close\"}'\n"
+	original := openPromptLogFile
+	t.Cleanup(func() { openPromptLogFile = original })
+	openPromptLogFile = func(path string) (io.WriteCloser, error) {
+		return failingCloseLogWriter{failClose: strings.HasSuffix(path, ".stdout.jsonl")}, nil
+	}
+
+	runner, prefix := fakeCodexRunner(t, script)
+	runner.RetainRawLogs = true
+	_, err := runner.RunPrompt(t.TempDir(), "hello", nil, prefix)
+	if err == nil || !strings.Contains(err.Error(), "codex log write failed") || !strings.Contains(err.Error(), "close flush failed") {
+		t.Fatalf("expected log close error, got %v", err)
+	}
+}
 
 func assertCodexPromptFailsFast(t *testing.T, script, want string) {
 	t.Helper()
