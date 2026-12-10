@@ -89,13 +89,8 @@ func (s *SharedProgressState) Snapshot() ProgressSnapshot {
 	now := time.Now()
 	stages := make([]StageSnapshot, 0, len(s.stages))
 	for _, stage := range s.stages {
-		var rn *int
-		if stage.RoundNumber != nil {
-			v := *stage.RoundNumber
-			rn = &v
-		}
 		stages = append(stages, StageSnapshot{
-			RoundNumber: rn,
+			RoundNumber: copyRoundPtr(stage.RoundNumber),
 			Name:        stage.Name,
 			Status:      stage.Status,
 			Message:     stage.Message,
@@ -160,18 +155,25 @@ func (r *TUIProgressReporter) RunStarted(runID, repo, sourceBranch, mode, runRoo
 func (r *TUIProgressReporter) StageStarted(stageName string, roundNumber *int, message string) {
 	r.state.mu.Lock()
 	defer r.state.mu.Unlock()
-	var rn *int
-	if roundNumber != nil {
-		v := *roundNumber
-		rn = &v
-	}
 	r.state.stages = append(r.state.stages, StageState{
-		RoundNumber: rn,
+		RoundNumber: copyRoundPtr(roundNumber),
 		Name:        stageName,
 		Status:      "running",
 		Message:     message,
 		StartedAt:   time.Now(),
 	})
+}
+
+func roundPtr(round int) *int {
+	v := round
+	return &v
+}
+
+func copyRoundPtr(roundNumber *int) *int {
+	if roundNumber == nil {
+		return nil
+	}
+	return roundPtr(*roundNumber)
 }
 
 func roundEqual(a, b *int) bool {
@@ -204,13 +206,8 @@ func (r *TUIProgressReporter) StageProgress(stageName, message string, roundNumb
 		r.state.stages[matchedCompleted].Message = message
 		return
 	}
-	var rn *int
-	if roundNumber != nil {
-		v := *roundNumber
-		rn = &v
-	}
 	r.state.stages = append(r.state.stages, StageState{
-		RoundNumber: rn,
+		RoundNumber: copyRoundPtr(roundNumber),
 		Name:        stageName,
 		Status:      "running",
 		Message:     message,
@@ -237,17 +234,12 @@ func (r *TUIProgressReporter) StageFinished(stageName string, roundNumber *int, 
 			return
 		}
 	}
-	var rn *int
-	if roundNumber != nil {
-		v := *roundNumber
-		rn = &v
-	}
 	status := "done"
 	if !success {
 		status = "failed"
 	}
 	r.state.stages = append(r.state.stages, StageState{
-		RoundNumber: rn,
+		RoundNumber: copyRoundPtr(roundNumber),
 		Name:        stageName,
 		Status:      status,
 		Message:     message,

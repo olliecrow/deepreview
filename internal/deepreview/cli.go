@@ -710,9 +710,7 @@ func runReviewCommand(args []string) int {
 			return exitCodeIncomplete
 		}
 		fmt.Fprintf(os.Stderr, "deepreview error: %s\n", err.Error())
-		if shouldPrintFailureArtifactSummary(err) {
-			printFailureArtifactSummary(os.Stderr, orchestrator, parsed.Config)
-		}
+		printFailureArtifactSummary(os.Stderr, orchestrator, parsed.Config)
 		return 1
 	}
 	if interruptCount.Load() > 0 {
@@ -971,14 +969,10 @@ func buildDoctorChecks(o *Orchestrator) []doctorCheck {
 }
 
 func firstOutputLine(stdout, stderr string) string {
-	raw := strings.TrimSpace(stderr)
-	if raw == "" {
-		raw = strings.TrimSpace(stdout)
+	line := firstNonEmptyLine(stderr)
+	if line == "" {
+		line = firstNonEmptyLine(stdout)
 	}
-	if raw == "" {
-		return "no output"
-	}
-	line := strings.TrimSpace(strings.Split(raw, "\n")[0])
 	if line == "" {
 		return "no output"
 	}
@@ -1103,10 +1097,6 @@ func isInterruptError(err error) bool {
 		return true
 	}
 	return false
-}
-
-func shouldPrintFailureArtifactSummary(err error) bool {
-	return err != nil
 }
 
 const retainRawLogsNotice = "deepreview: retaining raw Codex logs for this run. These files can contain source, credentials, and prompts. Delete this run's directory under runs/ when you no longer need them."

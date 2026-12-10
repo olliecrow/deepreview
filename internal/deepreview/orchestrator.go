@@ -1286,11 +1286,6 @@ func (o *Orchestrator) verifyYoloDefaultBranchPushAllowed(candidateBranch, defau
 	return nil
 }
 
-func roundPtr(round int) *int {
-	v := round
-	return &v
-}
-
 type roundLoopControl struct {
 	shouldContinue bool
 	message        string
@@ -2406,14 +2401,14 @@ func (o *Orchestrator) validateNoManagedOperationalArtifactChanges(baseRef, head
 	return nil
 }
 
-func (o *Orchestrator) validateNoManagedOperationalArtifactChangesInDiff(baseRef, headRef string) error {
+func (o *Orchestrator) validateFilesForBlockedArtifacts(baseRef, headRef, internalErrFmt, operationalErrFmt string) ([]string, error) {
 	files, err := ListChangedFiles(o.managedRepoPath, o.config.GitBin, baseRef, headRef)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, file := range files {
 		if isInternalArtifactPath(file) {
-			return NewDeepReviewError("internal deepreview artifacts must not be committed: %s", file)
+			return nil, NewDeepReviewError(internalErrFmt, file)
 		}
 		root, ok := managedOperationalArtifactRoot(file)
 		if !ok {
@@ -2421,14 +2416,24 @@ func (o *Orchestrator) validateNoManagedOperationalArtifactChangesInDiff(baseRef
 		}
 		trackedAtBase, err := RefHasTrackedEntries(o.managedRepoPath, o.config.GitBin, baseRef, root)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if trackedAtBase {
 			continue
 		}
-		return NewDeepReviewError("operational artifacts must not be committed: %s", file)
+		return nil, NewDeepReviewError(operationalErrFmt, file)
 	}
-	return nil
+	return files, nil
+}
+
+func (o *Orchestrator) validateNoManagedOperationalArtifactChangesInDiff(baseRef, headRef string) error {
+	_, err := o.validateFilesForBlockedArtifacts(
+		baseRef,
+		headRef,
+		"internal deepreview artifacts must not be committed: %s",
+		"operational artifacts must not be committed: %s",
+	)
+	return err
 }
 
 func (o *Orchestrator) validateDeliveryFiles(candidateBranch string) ([]string, error) {
@@ -2436,42 +2441,12 @@ func (o *Orchestrator) validateDeliveryFiles(candidateBranch string) ([]string, 
 }
 
 func (o *Orchestrator) validateDeliveryFilesBetween(baseRef, headRef string) ([]string, error) {
-	files, err := ListChangedFiles(o.managedRepoPath, o.config.GitBin, baseRef, headRef)
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range files {
-		if isInternalArtifactPath(file) {
-			return nil, NewDeepReviewError("delivery blocked: internal deepreview artifacts detected in branch diff: %s", file)
-		}
-		root, ok := managedOperationalArtifactRoot(file)
-		if !ok {
-			continue
-		}
-		trackedAtSource, err := RefHasTrackedEntries(o.managedRepoPath, o.config.GitBin, baseRef, root)
-		if err != nil {
-			return nil, err
-		}
-		if trackedAtSource {
-			continue
-		}
-		return nil, NewDeepReviewError("delivery blocked: operational artifacts detected in branch diff: %s", file)
-	}
-	return files, nil
-}
-
-func summarizePrivacyScanIssues(commitScanErr, fileScanErr error) string {
-	issues := make([]string, 0, 2)
-	if commitScanErr != nil {
-		issues = append(issues, "commit-message scan: "+progressMessage(commitScanErr))
-	}
-	if fileScanErr != nil {
-		issues = append(issues, "changed-file scan: "+progressMessage(fileScanErr))
-	}
-	if len(issues) == 0 {
-		return "none"
-	}
-	return strings.Join(issues, " | ")
+	return o.validateFilesForBlockedArtifacts(
+		baseRef,
+		headRef,
+		"delivery blocked: internal deepreview artifacts detected in branch diff: %s",
+		"delivery blocked: operational artifacts detected in branch diff: %s",
+	)
 }
 
 func (o *Orchestrator) ensureManagedOperationalExcludes(ref string) error {
@@ -3173,15 +3148,15 @@ func readPromptDeliveryResult(path string, expectedMode string) (promptDeliveryR
 	return result, nil
 }
 
-func (o *Orchestrator) resolvePreparedDeliveryRef(candidateBranch string) (string, string, string, error) {
+func (o *Orchestrator) resolvePreparedDeliveryRef(candidateBranch string) (string, string, error) {
 	switch o.config.Mode {
 	case ModePR:
 		deliveryBranch := o.deliveryBranchName()
-		return candidateBranch, candidateBranch + ":" + deliveryBranch, deliveryBranch, nil
+		return candidateBranch, deliveryBranch, nil
 	case ModeYolo:
-		return candidateBranch, candidateBranch + ":" + o.config.SourceBranch, o.config.SourceBranch, nil
+		return candidateBranch, o.config.SourceBranch, nil
 	default:
-		return "", "", "", NewDeepReviewError("unsupported delivery mode: %s", o.config.Mode)
+		return "", "", NewDeepReviewError("unsupported delivery mode: %s", o.config.Mode)
 	}
 }
 
@@ -3489,31 +3464,28 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	}
 
 	logPrefix := filepath.Join(deliveryDir, "deliver")
-	_, err = func() (CodexRunResult, error) {
-		result, err := o.runPromptWithHeartbeat(
-			deliveryWorktree,
-			prompt,
-			nil,
-			true,
-			logPrefix,
-			[]string{resultWorktreePath},
-			0,
-			"delivery / merge-ready publish",
-			"running codex delivery workflow",
-			"delivery",
-			"getting branch and PR into merge-ready state",
-			func(_ int, _ int, _ *promptInactivityError) error {
-				return recreateDetachedPromptWorktree(
-					o.managedRepoPath,
-					deliveryWorktree,
-					o.config.GitBin,
-					candidateHead,
-					nil,
-				)
-			},
-		)
-		return result, err
-	}()
+	_, err = o.runPromptWithHeartbeat(
+		deliveryWorktree,
+		prompt,
+		nil,
+		true,
+		logPrefix,
+		[]string{resultWorktreePath},
+		0,
+		"delivery / merge-ready publish",
+		"running codex delivery workflow",
+		"delivery",
+		"getting branch and PR into merge-ready state",
+		func(_ int, _ int, _ *promptInactivityError) error {
+			return recreateDetachedPromptWorktree(
+				o.managedRepoPath,
+				deliveryWorktree,
+				o.config.GitBin,
+				candidateHead,
+				nil,
+			)
+		},
+	)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
@@ -3560,7 +3532,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	}
 
 	baseRef := "origin/" + o.config.SourceBranch
-	publishRef, pushRefspec, commitsBranch, err := o.resolvePreparedDeliveryRef(candidateBranch)
+	publishRef, commitsBranch, err := o.resolvePreparedDeliveryRef(candidateBranch)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
@@ -3621,7 +3593,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	if err != nil {
 		return DeliveryResult{}, err
 	}
-	pushRefspec, err = PublicationRefspec(o.config.GitBin, reviewedHead, commitsBranch)
+	pushRefspec, err := PublicationRefspec(o.config.GitBin, reviewedHead, commitsBranch)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
@@ -3951,14 +3923,12 @@ func (o *Orchestrator) buildPRBody(summaries, changedFiles []string, opts prDeli
 	return o.buildCompactPRBody(summaries, changedFiles, opts)
 }
 
-func basePRTitleFromChanges(changedFiles []string) string {
-	if len(changedFiles) == 0 {
-		return "deepreview: review updates"
-	}
-	type pair struct {
-		area  string
-		count int
-	}
+type changedAreaCount struct {
+	area  string
+	count int
+}
+
+func countChangedAreas(changedFiles []string) ([]changedAreaCount, int) {
 	counts := map[string]int{}
 	seenFiles := map[string]struct{}{}
 	for _, raw := range changedFiles {
@@ -3976,12 +3946,9 @@ func basePRTitleFromChanges(changedFiles []string) string {
 		}
 		counts[area]++
 	}
-	if len(counts) == 0 {
-		return "deepreview: review updates"
-	}
-	areas := make([]pair, 0, len(counts))
+	areas := make([]changedAreaCount, 0, len(counts))
 	for area, count := range counts {
-		areas = append(areas, pair{area: area, count: count})
+		areas = append(areas, changedAreaCount{area: area, count: count})
 	}
 	sort.Slice(areas, func(i, j int) bool {
 		if areas[i].count == areas[j].count {
@@ -3989,8 +3956,15 @@ func basePRTitleFromChanges(changedFiles []string) string {
 		}
 		return areas[i].count > areas[j].count
 	})
+	return areas, len(seenFiles)
+}
+
+func basePRTitleFromChanges(changedFiles []string) string {
+	areas, totalFiles := countChangedAreas(changedFiles)
+	if len(areas) == 0 {
+		return "deepreview: review updates"
+	}
 	top := sanitizePublicText(strings.TrimSpace(areas[0].area))
-	totalFiles := len(seenFiles)
 	switch top {
 	case "", "repo root":
 		return fmt.Sprintf("deepreview: review updates (%d files)", totalFiles)
@@ -4078,35 +4052,10 @@ func latestRoundStatus(summaries []string) (string, RoundStatus, bool) {
 }
 
 func summarizeChangedAreas(changedFiles []string, limit int) string {
-	if len(changedFiles) == 0 {
+	pairs, _ := countChangedAreas(changedFiles)
+	if len(pairs) == 0 {
 		return "none"
 	}
-	counts := map[string]int{}
-	for _, path := range changedFiles {
-		path = strings.TrimSpace(path)
-		if path == "" {
-			continue
-		}
-		area := "repo root"
-		if idx := strings.Index(path, "/"); idx > 0 {
-			area = path[:idx]
-		}
-		counts[area]++
-	}
-	type pair struct {
-		area  string
-		count int
-	}
-	pairs := make([]pair, 0, len(counts))
-	for area, count := range counts {
-		pairs = append(pairs, pair{area: area, count: count})
-	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].count == pairs[j].count {
-			return pairs[i].area < pairs[j].area
-		}
-		return pairs[i].count > pairs[j].count
-	})
 	if limit <= 0 || limit > len(pairs) {
 		limit = len(pairs)
 	}

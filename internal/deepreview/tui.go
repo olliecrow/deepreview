@@ -301,14 +301,6 @@ func stageRound(roundNumber *int) string {
 	return fmt.Sprintf("%d", *roundNumber)
 }
 
-func copyRoundPtr(roundNumber *int) *int {
-	if roundNumber == nil {
-		return nil
-	}
-	v := *roundNumber
-	return &v
-}
-
 func isPlannableStage(name string) bool {
 	switch name {
 	case "prepare", "independent review stage", "execute stage", "delivery":

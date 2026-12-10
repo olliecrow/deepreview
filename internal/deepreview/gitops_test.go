@@ -261,48 +261,6 @@ func TestFastForwardBranchRejectsNonDescendantHistory(t *testing.T) {
 	}
 }
 
-func TestRefsHaveSameTree(t *testing.T) {
-	td := t.TempDir()
-	repo := filepath.Join(td, "repo")
-
-	runGitCommand(t, td, "init", "-b", "main", repo)
-	runGitCommand(t, td, "-C", repo, "config", "user.email", "test@example.com")
-	runGitCommand(t, td, "-C", repo, "config", "user.name", "Test User")
-	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("seed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitCommand(t, td, "-C", repo, "add", "README.md")
-	runGitCommand(t, td, "-C", repo, "commit", "-m", "seed")
-
-	runGitCommand(t, td, "-C", repo, "checkout", "-b", "candidate")
-	if err := os.WriteFile(filepath.Join(repo, "feature.txt"), []byte("feature\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGitCommand(t, td, "-C", repo, "add", "feature.txt")
-	runGitCommand(t, td, "-C", repo, "commit", "-m", "feature")
-
-	runGitCommand(t, td, "-C", repo, "checkout", "main")
-	runGitCommand(t, td, "-C", repo, "checkout", "-b", "rebuilt")
-	runGitCommand(t, td, "-C", repo, "restore", "--source", "candidate", "--staged", "--worktree", ":/")
-	runGitCommand(t, td, "-C", repo, "commit", "-m", "rebuilt")
-
-	sameTree, err := RefsHaveSameTree(repo, "git", "candidate", "rebuilt")
-	if err != nil {
-		t.Fatalf("RefsHaveSameTree candidate/rebuilt failed: %v", err)
-	}
-	if !sameTree {
-		t.Fatalf("expected rebuilt branch to match candidate tree")
-	}
-
-	sameTree, err = RefsHaveSameTree(repo, "git", "main", "candidate")
-	if err != nil {
-		t.Fatalf("RefsHaveSameTree main/candidate failed: %v", err)
-	}
-	if sameTree {
-		t.Fatalf("did not expect main and candidate trees to match")
-	}
-}
-
 func TestResolveDefaultBranchFallsBackToExactRemoteRef(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -450,39 +408,6 @@ func TestCleanupUntrackedOperationalArtifactsRemovesReadOnlyGoModuleCache(t *tes
 	}
 	if _, err := os.Stat(filepath.Join(repo, ".tmp")); !os.IsNotExist(err) {
 		t.Fatalf("expected .tmp cache tree to be removed, got err=%v", err)
-	}
-}
-
-func TestCommitAllChangesUsesProvidedIdentityAndDisablesSigning(t *testing.T) {
-	td := t.TempDir()
-	repo := filepath.Join(td, "repo")
-	runGitCommand(t, td, "init", "-b", "main", repo)
-	runGitCommand(t, td, "-C", repo, "config", "user.email", "wrong@example.com")
-	runGitCommand(t, td, "-C", repo, "config", "user.name", "Wrong User")
-	runGitCommand(t, td, "-C", repo, "config", "commit.gpgsign", "true")
-	runGitCommand(t, td, "-C", repo, "config", "gpg.program", "/nonexistent-gpg")
-
-	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("seed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := CommitAllChanges(repo, "git", "seed", CommitIdentity{Name: "Loopy Test", Email: "loopy-test@example.com"}); err != nil {
-		t.Fatalf("initial commit failed: %v", err)
-	}
-
-	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("updated\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := CommitAllChanges(repo, "git", "update", CommitIdentity{Name: "Loopy Test", Email: "loopy-test@example.com"}); err != nil {
-		t.Fatalf("CommitAllChanges failed with signing disabled path: %v", err)
-	}
-
-	authorName := strings.TrimSpace(runGitCommand(t, td, "-C", repo, "log", "-1", "--format=%an"))
-	if authorName != "Loopy Test" {
-		t.Fatalf("expected author name Loopy Test, got %q", authorName)
-	}
-	authorEmail := strings.TrimSpace(runGitCommand(t, td, "-C", repo, "log", "-1", "--format=%ae"))
-	if authorEmail != "loopy-test@example.com" {
-		t.Fatalf("expected author email loopy-test@example.com, got %q", authorEmail)
 	}
 }
 

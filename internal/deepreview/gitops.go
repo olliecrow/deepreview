@@ -248,26 +248,6 @@ func RefContainsCommit(repoPath, gitBin, ancestorRef, descendantRef string) (boo
 	return strings.TrimSpace(mergeBase) == strings.TrimSpace(ancestorSHA), nil
 }
 
-func RefTree(repoPath, gitBin, ref string) (string, error) {
-	trimmedRef := strings.TrimSpace(ref)
-	if trimmedRef == "" {
-		return "", NewDeepReviewError("tree ref is required")
-	}
-	return Git(repoPath, gitBin, true, "rev-parse", "--verify", trimmedRef+"^{tree}")
-}
-
-func RefsHaveSameTree(repoPath, gitBin, leftRef, rightRef string) (bool, error) {
-	leftTree, err := RefTree(repoPath, gitBin, leftRef)
-	if err != nil {
-		return false, err
-	}
-	rightTree, err := RefTree(repoPath, gitBin, rightRef)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(leftTree) == strings.TrimSpace(rightTree), nil
-}
-
 func ensureWorktreeParent(path string) error {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -446,7 +426,7 @@ func waitForCleanupRetry(ctx context.Context) bool {
 	}
 }
 
-func runBoundedGit(ctx context.Context, command ...string) error {
+func boundedCleanupTimeout(ctx context.Context) time.Duration {
 	timeout := worktreeGitCommandTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
@@ -454,6 +434,11 @@ func runBoundedGit(ctx context.Context, command ...string) error {
 			timeout = remaining
 		}
 	}
+	return timeout
+}
+
+func runBoundedGit(ctx context.Context, command ...string) error {
+	timeout := boundedCleanupTimeout(ctx)
 	if timeout <= 0 {
 		return NewDeepReviewError("worktree cleanup timed out: %s", strings.Join(command, " "))
 	}
@@ -462,13 +447,7 @@ func runBoundedGit(ctx context.Context, command ...string) error {
 }
 
 func worktreeRegistrationExists(ctx context.Context, gitDir, gitBin, worktreePath string) (bool, error) {
-	timeout := worktreeGitCommandTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining < timeout {
-			timeout = remaining
-		}
-	}
+	timeout := boundedCleanupTimeout(ctx)
 	if timeout <= 0 {
 		return false, NewDeepReviewError("worktree cleanup timed out before registration check: %s", worktreePath)
 	}
@@ -1017,33 +996,6 @@ func HasUncommittedChanges(repoPath, gitBin string) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(status) != "", nil
-}
-
-func CommitAllChanges(repoPath, gitBin, message string, identity CommitIdentity) error {
-	if _, err := RunCommand([]string{gitBin, "-C", repoPath, "add", "-A"}, "", "", true, 0); err != nil {
-		return err
-	}
-	changed, err := HasUncommittedChanges(repoPath, gitBin)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	command := []string{
-		gitBin,
-		"-C", repoPath,
-		"-c", "commit.gpgsign=false",
-	}
-	if strings.TrimSpace(identity.Name) != "" {
-		command = append(command, "-c", "user.name="+identity.Name)
-	}
-	if strings.TrimSpace(identity.Email) != "" {
-		command = append(command, "-c", "user.email="+identity.Email)
-	}
-	command = append(command, "commit", "--no-gpg-sign", "-m", message)
-	_, err = RunCommand(command, "", "", true, 0)
-	return err
 }
 
 // publicationDiff fixes the output format and inspects raw blobs regardless of

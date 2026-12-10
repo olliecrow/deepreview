@@ -108,7 +108,7 @@ func validateTriageDecision(decision triageDecision) error {
 	seen := map[string]struct{}{}
 	for _, item := range decision.Items {
 		id := strings.TrimSpace(item.ID)
-		if id == "" || strings.Contains(id, "/") || strings.Contains(id, "..") || !triageIDPattern(id) {
+		if !validPathSegment(id) {
 			return NewDeepReviewError("triage item id must be one safe segment")
 		}
 		if _, ok := seen[id]; ok {
@@ -131,20 +131,6 @@ func validateTriageDecision(decision triageDecision) error {
 		}
 	}
 	return nil
-}
-
-func triageIDPattern(id string) bool {
-	for _, r := range id {
-		switch {
-		case r >= 'a' && r <= 'z':
-		case r >= 'A' && r <= 'Z':
-		case r >= '0' && r <= '9':
-		case r == '.' || r == '_' || r == '-':
-		default:
-			return false
-		}
-	}
-	return id != "" && id != "." && id != ".."
 }
 
 func persistValidatedTriageAndPlan(srcRoot, dstRoot string) error {

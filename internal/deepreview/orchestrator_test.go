@@ -1772,6 +1772,26 @@ func TestBasePRTitleFromChangesHandlesRootOnlyChanges(t *testing.T) {
 	}
 }
 
+func TestCountChangedAreasDeduplicatesPathsInTitleAndSummary(t *testing.T) {
+	paths := []string{"cmd/a.go", " cmd/a.go ", "", "internal/x.go", "internal/y.go", "internal/x.go", "README.md"}
+	areas, total := countChangedAreas(paths)
+	if total != 4 {
+		t.Fatalf("expected 4 unique files, got %d", total)
+	}
+	if len(areas) != 3 || areas[0].area != "internal" || areas[0].count != 2 || areas[1].area != "cmd" || areas[1].count != 1 || areas[2].area != "repo root" || areas[2].count != 1 {
+		t.Fatalf("unexpected changed areas: %+v", areas)
+	}
+	if got := basePRTitleFromChanges(paths); got != "deepreview: internal updates (4 files)" {
+		t.Fatalf("unexpected deduplicated PR title: %q", got)
+	}
+	if got := summarizeChangedAreas(paths, 6); got != "`internal` (2), `cmd` (1), `repo root` (1)" {
+		t.Fatalf("unexpected deduplicated area summary: %q", got)
+	}
+	if got := summarizeChangedAreas([]string{" ", ""}, 6); got != "none" {
+		t.Fatalf("expected none for blank-only changed files, got %q", got)
+	}
+}
+
 func TestEvaluateRoundLoopControlContinueAlwaysContinues(t *testing.T) {
 	control := evaluateRoundLoopControl(RoundStatus{Decision: "continue", Reason: "more work"}, false, 0)
 	if !control.shouldContinue {

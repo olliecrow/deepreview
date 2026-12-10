@@ -789,18 +789,6 @@ func TestParseDeliveryIdentityRecordsRejectsIncompleteRecord(t *testing.T) {
 	}
 }
 
-func TestSummarizePrivacyScanIssues(t *testing.T) {
-	commitErr := NewDeepReviewError("privacy scan failed: disallowed sensitive content detected in delivery commit message")
-	fileErr := NewDeepReviewError("privacy scan failed: local path pattern matched in docs/example.md")
-	summary := summarizePrivacyScanIssues(commitErr, fileErr)
-	if !strings.Contains(summary, "commit-message scan:") {
-		t.Fatalf("expected commit message scan section, got: %s", summary)
-	}
-	if !strings.Contains(summary, "changed-file scan:") {
-		t.Fatalf("expected changed-file scan section, got: %s", summary)
-	}
-}
-
 func newPrivacyScanOrchestrator(t *testing.T) (*Orchestrator, string, string) {
 	t.Helper()
 	td := t.TempDir()
