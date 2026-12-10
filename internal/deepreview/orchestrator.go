@@ -49,6 +49,18 @@ type Orchestrator struct {
 	publicationEndpoint      string
 	commandCtx               context.Context
 	operationalExcludesReady bool
+	validatedDelivery        *validatedPublishableDelivery
+}
+
+type validatedPublishableDelivery struct {
+	defaultBranch   string
+	baseRef         string
+	baseSHA         string
+	policyRefSHA    string
+	candidateHead   string
+	candidateBranch string
+	publishRef      string
+	changedFiles    []string
 }
 
 type prDeliveryState struct {
@@ -445,7 +457,32 @@ func isOwnerRepoSlug(text string) bool {
 	return ownerRepoSlugRe.MatchString(strings.TrimSpace(text))
 }
 
+var (
+	defaultSecretRiskyPatterns           = secretRiskyPatterns
+	defaultSecretAssignmentRiskyPatterns = secretAssignmentRiskyPatterns
+	combinedSecretRiskyPatterns          = func() []*regexp.Regexp {
+		patterns := make([]*regexp.Regexp, 0, len(secretRiskyPatterns)+len(secretAssignmentRiskyPatterns))
+		patterns = append(patterns, secretRiskyPatterns...)
+		patterns = append(patterns, secretAssignmentRiskyPatterns...)
+		return patterns
+	}()
+)
+
+func slicesShareBacking(a, b []*regexp.Regexp) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
 func allSecretRiskyPatterns() []*regexp.Regexp {
+	if slicesShareBacking(secretRiskyPatterns, defaultSecretRiskyPatterns) &&
+		slicesShareBacking(secretAssignmentRiskyPatterns, defaultSecretAssignmentRiskyPatterns) {
+		return combinedSecretRiskyPatterns
+	}
 	patterns := make([]*regexp.Regexp, 0, len(secretRiskyPatterns)+len(secretAssignmentRiskyPatterns))
 	patterns = append(patterns, secretRiskyPatterns...)
 	patterns = append(patterns, secretAssignmentRiskyPatterns...)
@@ -677,6 +714,11 @@ func (o *Orchestrator) Run() (retErr error) {
 			switch {
 			case publishErr != nil:
 				retErr = errors.Join(retErr, publishErr)
+				if o.LastDelivery() != nil {
+					if summaryErr := o.ensureTerminalFinalSummary(defaultBranch, candidateBranch, roundSummaries); summaryErr != nil {
+						o.noteSummaryDiagnostic(summaryErr)
+					}
+				}
 				o.setOutcome(outcomeFailed)
 				o.reporter.RunFinished(false, retErr.Error())
 			case published:
@@ -687,6 +729,11 @@ func (o *Orchestrator) Run() (retErr error) {
 				o.setOutcome(outcomeIncomplete)
 				o.reporter.RunFinished(false, "run ended incomplete: "+progressMessage(retErr))
 			default:
+				if o.LastDelivery() != nil {
+					if summaryErr := o.ensureTerminalFinalSummary(defaultBranch, candidateBranch, roundSummaries); summaryErr != nil {
+						o.noteSummaryDiagnostic(summaryErr)
+					}
+				}
 				o.setOutcome(outcomeFailed)
 				o.reporter.RunFinished(false, retErr.Error())
 			}
@@ -941,6 +988,10 @@ func (o *Orchestrator) ensureTerminalFinalSummary(defaultBranch, candidateBranch
 		summaries = discovered
 	}
 	if len(summaries) == 0 {
+		health, healthErr := collectRunHealth(o.runRoot, o.config.RunID, lastDelivery.Mode)
+		if healthErr == nil {
+			_ = writeRunHealthArtifacts(o.runRoot, health)
+		}
 		return NewDeepReviewError("cannot write final summary: no completed round records are available")
 	}
 	return o.writeFinalSummary(*lastDelivery, summaries)
@@ -1708,13 +1759,16 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 		workerReviewPath := filepath.Join(worktreePath, ".deepreview", fmt.Sprintf("review-%02d.md", workerID))
 		workerNotesPath := filepath.Join(worktreePath, ".deepreview", fmt.Sprintf("review-%02d.notes.md", workerID))
 		if err := mkdirPrivate(workerDir); err != nil {
+			o.reporter.StageFinished("independent review stage", roundPtr(round), false, progressMessage(err))
 			return nil, err
 		}
 		if err := addDetachedWorktreeContext(stageCtx, o.managedRepoPath, o.config.GitBin, worktreePath, candidateHead); err != nil {
+			o.reporter.StageFinished("independent review stage", roundPtr(round), false, progressMessage(err))
 			return nil, err
 		}
 		worktrees = append(worktrees, worktreePath)
 		if err := mkdirAllFromRoot(worktreePath, ".deepreview"); err != nil {
+			o.reporter.StageFinished("independent review stage", roundPtr(round), false, progressMessage(err))
 			return nil, err
 		}
 		reviewPaths = append(reviewPaths, reviewPath)
@@ -2612,50 +2666,156 @@ func (o *Orchestrator) secretHygieneScanBetween(baseRef, headRef string) error {
 }
 
 func (o *Orchestrator) secretHygieneScanDiff(baseRef, headRef string) error {
-	changedFiles, err := ListChangedFiles(o.managedRepoPath, o.config.GitBin, baseRef, headRef)
+	changedEntries, err := listChangedFileStatuses(o.managedRepoPath, o.config.GitBin, baseRef, headRef)
 	if err != nil {
 		return err
 	}
+	if len(changedEntries) == 0 {
+		return nil
+	}
 
-	for _, rel := range changedFiles {
-		if err := privacyScanText(rel, "changed path"); err != nil {
+	knownNonDeleted := make(map[string]struct{}, len(changedEntries))
+	nonDeleted := make([]changedFileStatus, 0, len(changedEntries))
+	for _, entry := range changedEntries {
+		if err := privacyScanText(entry.Path, "changed path"); err != nil {
 			return NewDeepReviewError("privacy scan failed: disallowed sensitive content detected in a changed path")
 		}
-		addedLines, err := AddedLinesBetweenRefs(o.managedRepoPath, o.config.GitBin, baseRef, headRef, rel)
+		if entry.Status == "D" {
+			continue
+		}
+		knownNonDeleted[entry.Path] = struct{}{}
+		nonDeleted = append(nonDeleted, entry)
+	}
+	if len(nonDeleted) == 0 {
+		return nil
+	}
+
+	commitDiff, diffErr := publicationDiff(
+		o.managedRepoPath,
+		o.config.GitBin,
+		"--unified=0",
+		"--end-of-options",
+		baseRef+".."+headRef,
+		"--",
+	)
+	if diffErr != nil {
+		if isInterruptError(diffErr) {
+			return diffErr
+		}
+		return o.secretHygieneScanFilesPerFile(baseRef, headRef, nonDeleted)
+	}
+
+	sections := parseUnifiedCommitDiff(commitDiff, knownNonDeleted)
+	var fallbackEntries []changedFileStatus
+	for _, entry := range nonDeleted {
+		section, ok := sections[entry.Path]
+		if !ok || section.IsBinary || section.HasNUL || len(section.AddedLines) == 0 {
+			fallbackEntries = append(fallbackEntries, entry)
+			continue
+		}
+		addedText := strings.Join(section.AddedLines, "\n")
+		if err := privacyScanText(addedText, entry.Path); err != nil {
+			return err
+		}
+	}
+	if len(fallbackEntries) == 0 {
+		return nil
+	}
+	return o.secretHygieneScanFallbackFiles(baseRef, headRef, fallbackEntries)
+}
+
+func (o *Orchestrator) secretHygieneScanFilesPerFile(baseRef, headRef string, entries []changedFileStatus) error {
+	var fallbackEntries []changedFileStatus
+	for _, entry := range entries {
+		addedLines, err := AddedLinesBetweenRefs(o.managedRepoPath, o.config.GitBin, baseRef, headRef, entry.Path)
 		if err != nil {
-			return privacyScanReadFailure(rel, "read added lines")
+			return privacyScanReadFailure(entry.Path, "read added lines")
 		}
 		addedText := strings.Join(addedLines, "\n")
 		if len(addedLines) > 0 && !strings.ContainsRune(addedText, 0) {
-			if err := privacyScanText(addedText, rel); err != nil {
+			if err := privacyScanText(addedText, entry.Path); err != nil {
 				return err
 			}
 			continue
 		}
-		status, err := ChangedFileStatusBetweenRefs(o.managedRepoPath, o.config.GitBin, baseRef, headRef, rel)
+		fallbackEntries = append(fallbackEntries, entry)
+	}
+	if len(fallbackEntries) == 0 {
+		return nil
+	}
+	return o.secretHygieneScanFallbackFiles(baseRef, headRef, fallbackEntries)
+}
+
+func (o *Orchestrator) secretHygieneScanFallbackFiles(baseRef, headRef string, entries []changedFileStatus) error {
+	var batchable []changedFileStatus
+	var perFile []changedFileStatus
+	for _, entry := range entries {
+		if strings.ContainsAny(entry.Path, "\n\r") {
+			perFile = append(perFile, entry)
+		} else {
+			batchable = append(batchable, entry)
+		}
+	}
+	if len(batchable) == 1 {
+		perFile = append(perFile, batchable[0])
+		batchable = nil
+	}
+
+	if len(batchable) > 1 {
+		type batchTarget struct {
+			entry  changedFileStatus
+			isBase bool
+		}
+		specs := make([]blobBatchSpec, 0, len(batchable)*2)
+		targets := make([]batchTarget, 0, len(batchable)*2)
+		for _, entry := range batchable {
+			if entry.Status == "M" {
+				specs = append(specs, blobBatchSpec{Ref: baseRef, Path: entry.Path})
+				targets = append(targets, batchTarget{entry: entry, isBase: true})
+			}
+			specs = append(specs, blobBatchSpec{Ref: headRef, Path: entry.Path})
+			targets = append(targets, batchTarget{entry: entry, isBase: false})
+		}
+		var pendingBase []byte
+		err := streamBlobsBatch(o.commandContext(), o.managedRepoPath, o.config.GitBin, specs, func(idx int, content []byte) error {
+			target := targets[idx]
+			if target.isBase {
+				pendingBase = content
+				return nil
+			}
+			base := pendingBase
+			pendingBase = nil
+			if len(content) == 0 {
+				return nil
+			}
+			return privacyScanModifiedBinaryText(string(base), string(content), target.entry.Path)
+		})
 		if err != nil {
-			return privacyScanReadFailure(rel, "read file change status")
+			if isInterruptError(err) || strings.Contains(err.Error(), "privacy scan failed:") {
+				return err
+			}
+			return privacyScanReadFailure(batchable[0].Path, "read candidate file contents")
 		}
-		if status == "D" {
-			continue
-		}
+	}
+
+	for _, entry := range perFile {
 		// NUL-containing lines and changes without added lines use raw bytes.
 		// Compare with the base so preexisting binary fixtures remain permitted.
-		headContent, err := FileContentAtRef(o.managedRepoPath, o.config.GitBin, headRef, rel)
+		headContent, err := FileContentAtRef(o.managedRepoPath, o.config.GitBin, headRef, entry.Path)
 		if err != nil {
-			return privacyScanReadFailure(rel, "read candidate file contents")
+			return privacyScanReadFailure(entry.Path, "read candidate file contents")
 		}
 		if len(headContent) == 0 {
 			continue
 		}
 		var baseContent []byte
-		if status == "M" {
-			baseContent, err = FileContentAtRef(o.managedRepoPath, o.config.GitBin, baseRef, rel)
+		if entry.Status == "M" {
+			baseContent, err = FileContentAtRef(o.managedRepoPath, o.config.GitBin, baseRef, entry.Path)
 			if err != nil {
-				return privacyScanReadFailure(rel, "read base file contents")
+				return privacyScanReadFailure(entry.Path, "read base file contents")
 			}
 		}
-		if err := privacyScanModifiedBinaryText(string(baseContent), string(headContent), rel); err != nil {
+		if err := privacyScanModifiedBinaryText(string(baseContent), string(headContent), entry.Path); err != nil {
 			return err
 		}
 	}
@@ -3084,6 +3244,24 @@ func (o *Orchestrator) validatePublishableDeliveryRef(defaultBranch, baseRef, ca
 	if err := o.validatePreparedDeliveryRef(candidateHead, candidateBranch, publishRef); err != nil {
 		return nil, err
 	}
+	policyRef := trustedPublishRangePolicyRef(defaultBranch, baseRef)
+	baseSHA, baseSHAErr := RevParse(o.managedRepoPath, o.config.GitBin, baseRef)
+	policyRefSHA, policySHAErr := RevParse(o.managedRepoPath, o.config.GitBin, policyRef)
+	if baseSHAErr == nil && policySHAErr == nil {
+		o.stateMu.RLock()
+		cached := o.validatedDelivery
+		o.stateMu.RUnlock()
+		if cached != nil &&
+			cached.defaultBranch == defaultBranch &&
+			cached.baseRef == baseRef &&
+			cached.baseSHA == baseSHA &&
+			cached.policyRefSHA == policyRefSHA &&
+			cached.candidateHead == strings.TrimSpace(candidateHead) &&
+			cached.candidateBranch == strings.TrimSpace(candidateBranch) &&
+			cached.publishRef == strings.TrimSpace(publishRef) {
+			return append([]string(nil), cached.changedFiles...), nil
+		}
+	}
 	// Both complete delivery and incomplete fallback must validate the exact ref
 	// that will be pushed, not just the current candidate tip.
 	changedFiles, err := o.validateDeliveryFilesBetween(baseRef, publishRef)
@@ -3096,7 +3274,7 @@ func (o *Orchestrator) validatePublishableDeliveryRef(defaultBranch, baseRef, ca
 	if err := o.validateNoManagedOperationalArtifactChanges(baseRef, publishRef); err != nil {
 		return nil, err
 	}
-	if err := o.deliveryPushRangePolicyScanBetween(trustedPublishRangePolicyRef(defaultBranch, baseRef), baseRef, publishRef); err != nil {
+	if err := o.deliveryPushRangePolicyScanBetween(policyRef, baseRef, publishRef); err != nil {
 		return nil, err
 	}
 	if err := o.deliveryCommitMessageScanBetween(baseRef, publishRef); err != nil {
@@ -3107,6 +3285,20 @@ func (o *Orchestrator) validatePublishableDeliveryRef(defaultBranch, baseRef, ca
 	}
 	if err := o.secretHygieneScanBetween(baseRef, publishRef); err != nil {
 		return nil, err
+	}
+	if baseSHAErr == nil && policySHAErr == nil {
+		o.stateMu.Lock()
+		o.validatedDelivery = &validatedPublishableDelivery{
+			defaultBranch:   defaultBranch,
+			baseRef:         baseRef,
+			baseSHA:         baseSHA,
+			policyRefSHA:    policyRefSHA,
+			candidateHead:   strings.TrimSpace(candidateHead),
+			candidateBranch: strings.TrimSpace(candidateBranch),
+			publishRef:      strings.TrimSpace(publishRef),
+			changedFiles:    append([]string(nil), changedFiles...),
+		}
+		o.stateMu.Unlock()
 	}
 	return changedFiles, nil
 }
@@ -3160,7 +3352,26 @@ func (o *Orchestrator) validateMergeReadyPR(prURL string) error {
 				)
 				reportedPending = true
 			}
-			time.Sleep(mergeReadyPRPollInterval)
+			wait := time.Until(deadline)
+			if wait <= 0 {
+				return NewDeepReviewError(
+					"pull request mergeability did not settle within %s (mergeable=%s, mergeStateStatus=%s): %s",
+					mergeReadyPRValidationWindow,
+					displayMergeReadyStateValue(state.Mergeable),
+					displayMergeReadyStateValue(state.MergeStateStatus),
+					prURL,
+				)
+			}
+			if wait > mergeReadyPRPollInterval {
+				wait = mergeReadyPRPollInterval
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-o.commandContext().Done():
+				timer.Stop()
+				return o.commandContext().Err()
+			case <-timer.C:
+			}
 			continue
 		}
 		if normalizeMergeReadyStateValue(state.Mergeable) != "MERGEABLE" {
@@ -3171,7 +3382,8 @@ func (o *Orchestrator) validateMergeReadyPR(prURL string) error {
 }
 
 func (o *Orchestrator) readPullRequestMergeState(prURL string, timeout time.Duration) (pullRequestMergeState, error) {
-	completed, err := RunCommand(
+	completed, err := RunCommandContext(
+		o.commandContext(),
 		[]string{
 			o.config.GhBin,
 			"pr", "view",
@@ -3413,7 +3625,10 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	if err != nil {
 		return DeliveryResult{}, err
 	}
-	commitsURL := fmt.Sprintf("https://github.com/%s/commits/%s", o.repoIdentity.Slug(), escapeBranchForURL(commitsBranch))
+	commitsURL := ""
+	if o.repoIdentity.normalizedSourceType() == RepoSourceGitHub {
+		commitsURL = fmt.Sprintf("https://github.com/%s/commits/%s", o.repoIdentity.Slug(), escapeBranchForURL(commitsBranch))
+	}
 	if _, err := o.pushReviewedCommit(candidateBranch, commitsBranch); err != nil {
 		return DeliveryResult{}, err
 	}
@@ -3583,20 +3798,7 @@ func (o *Orchestrator) tryPublishIncompleteDraftPR(defaultBranch, candidateBranc
 		o.reporter.StageFinished("delivery", nil, false, "incomplete draft PR unavailable: "+progressMessage(err))
 		return false, err
 	}
-	if err := o.validatePreparedDeliveryRef(candidateHead, candidateBranch, candidateBranch); err != nil {
-		o.reporter.StageFinished("delivery", nil, false, "incomplete draft PR unavailable: "+progressMessage(err))
-		return false, err
-	}
-	changedFiles, err := o.validateDeliveryFiles(candidateBranch)
-	if err != nil {
-		o.reporter.StageFinished("delivery", nil, false, "incomplete draft PR unavailable: "+progressMessage(err))
-		return false, err
-	}
-	if len(changedFiles) == 0 {
-		o.reporter.StageFinished("delivery", nil, false, "incomplete draft PR not needed: no deliverable repository changes")
-		return false, nil
-	}
-	changedFiles, err = o.validatePublishableDeliveryRef(defaultBranch, baseRef, candidateHead, candidateBranch, candidateBranch)
+	changedFiles, err := o.validatePublishableDeliveryRef(defaultBranch, baseRef, candidateHead, candidateBranch, candidateBranch)
 	if err != nil {
 		o.reporter.StageFinished("delivery", nil, false, "incomplete draft PR unavailable: "+progressMessage(err))
 		return false, err

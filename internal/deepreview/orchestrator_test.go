@@ -2358,3 +2358,355 @@ func TestNamespaceSegmentsCanonicalizesGitHubSlugCase(t *testing.T) {
 		t.Fatal("expected Org/Repo and org/repo to share the same run lock")
 	}
 }
+
+func TestValidatePublishableDeliveryRefCachesUnchangedRef(t *testing.T) {
+	o, repoPath, sourceSHA := newPrivacyScanOrchestrator(t)
+	o.runRoot = t.TempDir()
+	repoParent := filepath.Dir(repoPath)
+
+	runGitTest(t, repoParent, "-C", repoPath, "checkout", "-B", "candidate", sourceSHA)
+	if err := os.WriteFile(filepath.Join(repoPath, "notes.txt"), []byte("clean change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoParent, "-C", repoPath, "add", "notes.txt")
+	runGitTest(t, repoParent, "-C", repoPath, "commit", "-m", "clean change")
+	head1 := strings.TrimSpace(runGitTest(t, repoParent, "-C", repoPath, "rev-parse", "candidate"))
+
+	diffLog := filepath.Join(t.TempDir(), "diff.log")
+	fakeGit := filepath.Join(t.TempDir(), "counting-git.sh")
+	writeShellScript(t, fakeGit, "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--unified=0\" ]; then\n    printf 'diff\\n' >> "+shellSingleQuote(diffLog)+"\n    break\n  fi\ndone\nexec git \"$@\"\n")
+	o.config.GitBin = fakeGit
+
+	files1, err := o.validatePublishableDeliveryRef("feature/test", "origin/feature/test", head1, "candidate", "candidate")
+	if err != nil {
+		t.Fatalf("first validatePublishableDeliveryRef failed: %v", err)
+	}
+	files2, err := o.validatePublishableDeliveryRef("feature/test", "origin/feature/test", head1, "candidate", "candidate")
+	if err != nil {
+		t.Fatalf("second validatePublishableDeliveryRef failed: %v", err)
+	}
+	if strings.Join(files1, ",") != strings.Join(files2, ",") {
+		t.Fatalf("cached changed files mismatch: %v vs %v", files1, files2)
+	}
+	data, err := os.ReadFile(diffLog)
+	if err != nil {
+		t.Fatalf("read diff log: %v", err)
+	}
+	if count := len(strings.Split(strings.TrimSpace(string(data)), "\n")); count != 1 {
+		t.Fatalf("expected second unchanged validation to use cache (1 diff total), got %d", count)
+	}
+
+	// Advancing candidate invalidates the cache and forces re-validation.
+	if err := os.WriteFile(filepath.Join(repoPath, "notes.txt"), []byte("second clean change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoParent, "-C", repoPath, "add", "notes.txt")
+	runGitTest(t, repoParent, "-C", repoPath, "commit", "-m", "second clean change")
+	head2 := strings.TrimSpace(runGitTest(t, repoParent, "-C", repoPath, "rev-parse", "candidate"))
+	if _, err := o.validatePublishableDeliveryRef("feature/test", "origin/feature/test", head2, "candidate", "candidate"); err != nil {
+		t.Fatalf("third validatePublishableDeliveryRef failed: %v", err)
+	}
+	data, err = os.ReadFile(diffLog)
+	if err != nil {
+		t.Fatalf("read diff log after advance: %v", err)
+	}
+	if count := len(strings.Split(strings.TrimSpace(string(data)), "\n")); count < 2 {
+		t.Fatalf("expected validation to re-run after candidate advanced, got %d diff calls", count)
+	}
+}
+
+func TestRunDeliveryStageYoloFilesystemRemoteOmitsGitHubCommitsURL(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitPath)+string(os.PathListSeparator)+"/bin")
+	t.Setenv(envRequireMulticodex, "")
+
+	td := t.TempDir()
+	remote := filepath.Join(td, "origin.git")
+	runGitTest(t, td, "init", "--bare", remote)
+
+	work := filepath.Join(td, "work")
+	runGitTest(t, td, "clone", remote, work)
+	runGitTest(t, td, "-C", work, "config", "user.name", "Test User")
+	runGitTest(t, td, "-C", work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, td, "-C", work, "add", "README.md")
+	runGitTest(t, td, "-C", work, "commit", "-m", "initial")
+	runGitTest(t, td, "-C", work, "branch", "-M", "main")
+	runGitTest(t, td, "-C", work, "push", "-u", "origin", "main")
+	runGitTest(t, td, "-C", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+	sourceSHA := strings.TrimSpace(runGitTest(t, td, "-C", work, "rev-parse", "HEAD"))
+
+	fakeCodex := filepath.Join(td, "fake-codex.sh")
+	writeShellScript(t, fakeCodex, `#!/bin/sh
+set -eu
+cat >/dev/null
+mkdir -p .deepreview/artifacts
+printf '{"mode":"yolo","incomplete":false}\n' > .deepreview/artifacts/delivery-result.json
+printf '{"type":"thread.started","thread_id":"thread-yolo-fs"}\n'
+`)
+
+	workspace := filepath.Join(td, "workspace")
+	cfg := ReviewConfig{
+		Repo:               work,
+		SourceBranch:       "main",
+		Concurrency:        1,
+		MaxRounds:          1,
+		Mode:               ModeYolo,
+		WorkspaceRoot:      workspace,
+		RunID:              "20260323T120000Z-yolofs",
+		CodexBin:           fakeCodex,
+		GitBin:             "git",
+		GhBin:              "gh",
+		CodexTimeout:       30 * time.Second,
+		ReviewInactivity:   30 * time.Second,
+		ReviewActivityPoll: 100 * time.Millisecond,
+		TrustRepo:          true,
+		CommitIdentity:     CommitIdentity{Name: "Test User", Email: "test@example.com"},
+	}
+	o, err := NewOrchestrator(cfg, &NullProgressReporter{})
+	if err != nil {
+		t.Fatalf("NewOrchestrator failed: %v", err)
+	}
+	if err := o.ensureRunRoot(); err != nil {
+		t.Fatal(err)
+	}
+	if err := CloneFresh(o.managedRepoPath, o.repoIdentity.CloneSource, o.config.GitBin); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfigureManagedGitIdentity(o.managedRepoPath, o.config.GitBin, cfg.CommitIdentity); err != nil {
+		t.Fatal(err)
+	}
+	o.preparedSourceSHA = sourceSHA
+	o.preparedDefaultSHA = sourceSHA
+	o.preparedDefaultBranch = "main"
+	o.publicationEndpoint = remote
+
+	candidateBranch := o.candidateBranchName("main", cfg.RunID)
+	runGitTest(t, td, "-C", o.managedRepoPath, "checkout", "-B", candidateBranch, sourceSHA)
+	if err := os.WriteFile(filepath.Join(o.managedRepoPath, "README.md"), []byte("updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, td, "-C", o.managedRepoPath, "add", "README.md")
+	runGitTest(t, td, "-C", o.managedRepoPath, "commit", "-m", "update readme")
+	runGitTest(t, td, "-C", o.managedRepoPath, "checkout", "--detach", sourceSHA)
+
+	delivery, err := o.runDeliveryStage("main", candidateBranch, nil, []string{"README.md"})
+	if err != nil {
+		t.Fatalf("runDeliveryStage failed: %v", err)
+	}
+	if delivery.Publication != publicationPushed {
+		t.Fatalf("expected pushed publication, got %q", delivery.Publication)
+	}
+	if delivery.CommitsURL != "" {
+		t.Fatalf("expected empty CommitsURL for local filesystem remote, got %q", delivery.CommitsURL)
+	}
+}
+
+func TestRunReviewStageEmitsStageFinishedOnSetupError(t *testing.T) {
+	td := t.TempDir()
+	repo := filepath.Join(td, "repo")
+	initCommittedRepo(t, repo)
+
+	state := NewSharedProgressState()
+	reporter := NewTUIProgressReporter(state)
+	o := &Orchestrator{
+		config: ReviewConfig{
+			Concurrency:        1,
+			MaxRounds:          1,
+			GitBin:             "git",
+			SourceBranch:       "main",
+			ReviewInactivity:   10 * time.Second,
+			ReviewActivityPoll: 100 * time.Millisecond,
+		},
+		repoIdentity:    RepoIdentity{SourceType: RepoSourceGitHub, Owner: "example", Name: "repo"},
+		managedRepoPath: repo,
+		runRoot:         filepath.Join(td, "run"),
+		reporter:        reporter,
+	}
+	roundDir := filepath.Join(o.runRoot, "round-01")
+	if err := os.MkdirAll(roundDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := o.runReviewStage(1, roundDir, "refs/heads/nonexistent-commit-ref", "main")
+	if err == nil {
+		t.Fatal("expected setup error for missing candidateHead")
+	}
+	snap := state.Snapshot()
+	if len(snap.Stages) == 0 {
+		t.Fatal("expected review stage to be recorded")
+	}
+	last := snap.Stages[len(snap.Stages)-1]
+	if last.Status != "failed" {
+		t.Fatalf("expected StageFinished(failed) on setup error, got status=%q", last.Status)
+	}
+}
+
+func TestValidateMergeReadyPRRespectsContextCancelDuringPoll(t *testing.T) {
+	td := t.TempDir()
+	fakeGH := filepath.Join(td, "fake-gh.sh")
+	writeShellScript(t, fakeGH, `#!/bin/sh
+set -eu
+printf '{"url":"https://example.com/owner/repo/pull/1","state":"OPEN","isDraft":false,"mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}\n'
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+
+	o := &Orchestrator{
+		config: ReviewConfig{
+			GhBin: fakeGH,
+		},
+		repoIdentity:    RepoIdentity{SourceType: RepoSourceGitHub, Owner: "owner", Name: "repo"},
+		managedRepoPath: td,
+		reporter:        &NullProgressReporter{},
+		commandCtx:      ctx,
+	}
+
+	started := time.Now()
+	err := o.validateMergeReadyPR("https://example.com/owner/repo/pull/1")
+	elapsed := time.Since(started)
+	if !errors.Is(err, context.Canceled) && !isInterruptError(err) {
+		t.Fatalf("expected context cancel error, got %v", err)
+	}
+	if elapsed >= mergeReadyPRPollInterval {
+		t.Fatalf("expected cancel to interrupt poll sleep promptly, took %s", elapsed)
+	}
+}
+
+func TestOrchestratorRunWritesRunHealthOnPostPRCreateValidationFailure(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitPath)+string(os.PathListSeparator)+"/bin")
+	t.Setenv(envRequireMulticodex, "")
+
+	td := t.TempDir()
+	remote := filepath.Join(td, "origin.git")
+	runGitTest(t, td, "init", "--bare", remote)
+
+	work := filepath.Join(td, "work")
+	runGitTest(t, td, "clone", remote, work)
+	runGitTest(t, td, "-C", work, "config", "user.name", "Test User")
+	runGitTest(t, td, "-C", work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, td, "-C", work, "add", "README.md")
+	runGitTest(t, td, "-C", work, "commit", "-m", "initial")
+	runGitTest(t, td, "-C", work, "branch", "-M", "main")
+	runGitTest(t, td, "-C", work, "push", "-u", "origin", "main")
+	runGitTest(t, td, "-C", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	fakeCodex := filepath.Join(td, "fake-codex.sh")
+	writeShellScript(t, fakeCodex, `#!/bin/sh
+set -eu
+prompt=$(cat)
+case "$prompt" in
+  *"independent review"*)
+    mkdir -p .deepreview
+    if grep -q "updated content" README.md; then
+      printf '%s\n%s\n' '- material_findings_found: no' '- merge_readiness: ready' > .deepreview/review-01.md
+    else
+      printf '%s\n%s\n' '- material_findings_found: yes' '- merge_readiness: needs_fixes' > .deepreview/review-01.md
+    fi
+    printf '{"type":"thread.started","thread_id":"thread-review"}\n'
+    ;;
+  *"round-triage.json"*)
+    mkdir -p .deepreview/artifacts
+    printf '# triage\n' > .deepreview/artifacts/round-triage.md
+    if grep -q "updated content" README.md; then
+      printf '{"no_op":true,"items":[]}\n' > .deepreview/artifacts/round-triage.json
+    else
+      printf '{"no_op":false,"items":[{"id":"fix-1","disposition":"accept","impact":"material","confidence":"high","evidence":"README needs update"}]}\n' > .deepreview/artifacts/round-triage.json
+    fi
+    printf '# plan\n' > .deepreview/artifacts/round-plan.md
+    printf '{"type":"thread.started","thread_id":"thread-exec"}\n'
+    ;;
+  *"round-status.json"*)
+    if ! grep -q "updated content" README.md; then
+      printf 'updated content\n' > README.md
+      git add README.md
+      git commit -m "fix: update README" >/dev/null
+    fi
+    mkdir -p .deepreview/artifacts
+    printf '# verification\npassed\n' > .deepreview/artifacts/round-verification.md
+    printf '# summary\nupdated\n' > .deepreview/artifacts/round-summary.md
+    printf '{"decision":"stop","reason":"done","confidence":0.95}\n' > .deepreview/artifacts/round-status.json
+    printf '{"type":"thread.started","thread_id":"thread-exec"}\n'
+    ;;
+  *"delivery-result.json"*)
+    mkdir -p .deepreview/artifacts
+    printf '{"mode":"pr","incomplete":false}\n' > .deepreview/artifacts/delivery-result.json
+    printf '{"type":"thread.started","thread_id":"thread-deliver"}\n'
+    ;;
+  *)
+    echo "unexpected prompt" >&2
+    exit 1
+    ;;
+esac
+`)
+
+	fakeGH := filepath.Join(td, "fake-gh.sh")
+	writeShellScript(t, fakeGH, `#!/bin/sh
+set -eu
+if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+  printf 'https://example.com/owner/repo/pull/42\n'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '{"url":"https://example.com/owner/repo/pull/42","state":"OPEN","isDraft":false,"mergeable":"CONFLICTING","mergeStateStatus":"DIRTY"}\n'
+  exit 0
+fi
+exit 0
+`)
+
+	workspace := filepath.Join(td, "workspace")
+	cfg := ReviewConfig{
+		Repo:               work,
+		SourceBranch:       "main",
+		Concurrency:        1,
+		MaxRounds:          2,
+		Mode:               ModeYolo,
+		WorkspaceRoot:      workspace,
+		RunID:              "20260323T120000Z-postpr",
+		CodexBin:           fakeCodex,
+		GitBin:             "git",
+		GhBin:              fakeGH,
+		CodexTimeout:       30 * time.Second,
+		ReviewInactivity:   30 * time.Second,
+		ReviewActivityPoll: 100 * time.Millisecond,
+		TrustRepo:          true,
+		CommitIdentity:     CommitIdentity{Name: "Test User", Email: "test@example.com"},
+	}
+	o, err := NewOrchestrator(cfg, &NullProgressReporter{})
+	if err != nil {
+		t.Fatalf("NewOrchestrator failed: %v", err)
+	}
+	o.config.Mode = ModePR
+	o.repoIdentity = RepoIdentity{
+		SourceType:  RepoSourceGitHub,
+		Owner:       "owner",
+		Name:        "repo",
+		CloneSource: remote,
+	}
+
+	err = o.Run()
+	if err == nil || !strings.Contains(err.Error(), "not mergeable yet") {
+		t.Fatalf("expected post-PR mergeability validation failure, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(o.RunRoot(), runHealthMDName)); statErr != nil {
+		t.Fatalf("expected run-health.md to be written on post-PR validation failure: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(o.RunRoot(), runHealthJSONName)); statErr != nil {
+		t.Fatalf("expected run-health.json to be written on post-PR validation failure: %v", statErr)
+	}
+}

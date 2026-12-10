@@ -1,13 +1,17 @@
 package deepreview
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1039,7 +1043,12 @@ func publicationDiff(repoPath, gitBin string, args ...string) (string, error) {
 	return gitRawStdout(repoPath, gitBin, append(command, args...)...)
 }
 
-func ListChangedFiles(repoPath, gitBin, baseRef, headRef string) ([]string, error) {
+type changedFileStatus struct {
+	Path   string
+	Status string
+}
+
+func listChangedFileStatuses(repoPath, gitBin, baseRef, headRef string) ([]changedFileStatus, error) {
 	out, err := publicationDiff(
 		repoPath,
 		gitBin,
@@ -1052,12 +1061,36 @@ func ListChangedFiles(repoPath, gitBin, baseRef, headRef string) ([]string, erro
 	if err != nil {
 		return nil, err
 	}
-	return parseNulDiffNameStatus(out)
+	return parseNulDiffNameStatuses(out)
+}
+
+func ListChangedFiles(repoPath, gitBin, baseRef, headRef string) ([]string, error) {
+	entries, err := listChangedFileStatuses(repoPath, gitBin, baseRef, headRef)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		paths = append(paths, entry.Path)
+	}
+	return paths, nil
 }
 
 // parseNulDiffNameStatus reads `git diff -z --name-status`.
 // Rename and copy records contain the old path and then the new path.
 func parseNulDiffNameStatus(raw string) ([]string, error) {
+	entries, err := parseNulDiffNameStatuses(raw)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		paths = append(paths, entry.Path)
+	}
+	return paths, nil
+}
+
+func parseNulDiffNameStatuses(raw string) ([]changedFileStatus, error) {
 	if raw == "" {
 		return nil, nil
 	}
@@ -1065,7 +1098,7 @@ func parseNulDiffNameStatus(raw string) ([]string, error) {
 		return nil, NewDeepReviewError("git diff path record is truncated")
 	}
 	fields := strings.Split(raw[:len(raw)-1], "\x00")
-	paths := make([]string, 0, len(fields))
+	entries := make([]changedFileStatus, 0, len(fields)/2)
 	for i := 0; i < len(fields); {
 		status := fields[i]
 		if status == "" {
@@ -1084,11 +1117,15 @@ func parseNulDiffNameStatus(raw string) ([]string, error) {
 			if path == "" {
 				return nil, NewDeepReviewError("git diff path record is truncated")
 			}
-			paths = append(paths, path)
+			entryStatus := status
+			if pathCount == 2 && n == 1 {
+				entryStatus = "D"
+			}
+			entries = append(entries, changedFileStatus{Path: path, Status: entryStatus})
 		}
 		i += 1 + pathCount
 	}
-	return paths, nil
+	return entries, nil
 }
 
 func ChangedFileStatusBetweenRefs(repoPath, gitBin, baseRef, headRef, relPath string) (string, error) {
@@ -1158,6 +1195,199 @@ func AddedLinesBetweenRefs(repoPath, gitBin, baseRef, headRef, relPath string) (
 		}
 	}
 	return added, nil
+}
+
+type parsedDiffSection struct {
+	AddedLines []string
+	HasNUL     bool
+	IsBinary   bool
+}
+
+func parseUnifiedCommitDiff(raw string, knownPaths map[string]struct{}) map[string]*parsedDiffSection {
+	sections := make(map[string]*parsedDiffSection, len(knownPaths))
+	var current *parsedDiffSection
+	currentPath := ""
+	inHunk := false
+
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			current = nil
+			currentPath = ""
+			inHunk = false
+			continue
+		}
+		if !inHunk {
+			if strings.HasPrefix(line, "+++ b/") {
+				candidate := strings.TrimPrefix(line, "+++ b/")
+				if _, ok := knownPaths[candidate]; !ok {
+					if trimmed := strings.TrimSuffix(candidate, "\t"); trimmed != candidate {
+						if _, ok2 := knownPaths[trimmed]; ok2 {
+							candidate = trimmed
+						}
+					}
+				}
+				if _, ok := knownPaths[candidate]; ok {
+					currentPath = candidate
+					current = &parsedDiffSection{}
+					sections[currentPath] = current
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "Binary files ") || line == "GIT binary patch" {
+				if current != nil {
+					current.IsBinary = true
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "@@ ") {
+				inHunk = true
+				continue
+			}
+			continue
+		}
+		if current != nil && strings.HasPrefix(line, "+") {
+			added := line[1:]
+			if strings.ContainsRune(added, 0) {
+				current.HasNUL = true
+			}
+			current.AddedLines = append(current.AddedLines, added)
+		}
+	}
+	return sections
+}
+
+type blobBatchSpec struct {
+	Ref  string
+	Path string
+}
+
+func streamBlobsBatch(
+	parent context.Context,
+	repoPath, gitBin string,
+	specs []blobBatchSpec,
+	onBlob func(index int, content []byte) error,
+) error {
+	if len(specs) == 0 {
+		return nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	timeout := defaultCommandTimeout
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(parent, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(parent)
+	}
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, gitBin, "-C", repoPath, "cat-file", "--batch")
+	configureCommandForManagedCancellation(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderrWriter := newStreamCaptureWriter(false)
+	cmd.Stderr = stderrWriter
+
+	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return commandContextError(ctx.Err(), cmd.Args, timeout, CompletedProcess{})
+		}
+		return err
+	}
+	if session := processSessionFromContext(ctx); session != nil {
+		session.register(cmd)
+		defer session.unregister(cmd)
+	} else {
+		registerActiveCommand(cmd)
+		defer unregisterActiveCommand(cmd)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		bw := bufio.NewWriter(stdin)
+		var writeErr error
+		for _, spec := range specs {
+			if _, err := bw.WriteString(spec.Ref + ":" + spec.Path + "\n"); err != nil {
+				writeErr = err
+				break
+			}
+		}
+		if writeErr == nil {
+			writeErr = bw.Flush()
+		}
+		if closeErr := stdin.Close(); writeErr == nil {
+			writeErr = closeErr
+		}
+		writeDone <- writeErr
+	}()
+
+	reader := bufio.NewReader(stdout)
+	var processErr error
+	for idx, spec := range specs {
+		headerLine, err := reader.ReadString('\n')
+		if err != nil {
+			processErr = NewDeepReviewError("unable to read %s at %s", spec.Path, spec.Ref)
+			break
+		}
+		header := strings.TrimRight(headerLine, "\r\n")
+		if strings.HasSuffix(header, " missing") || strings.HasSuffix(header, " ambiguous") {
+			processErr = NewDeepReviewError("unable to read %s at %s", spec.Path, spec.Ref)
+			break
+		}
+		fields := strings.Fields(header)
+		if len(fields) != 3 {
+			processErr = NewDeepReviewError("unable to read %s at %s", spec.Path, spec.Ref)
+			break
+		}
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size < 0 || size > int64(maxRetainedCommandOutput) {
+			processErr = NewDeepReviewError("blob exceeds %d bytes: %s", maxRetainedCommandOutput, spec.Path)
+			break
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(reader, buf); err != nil {
+			processErr = NewDeepReviewError("unable to read %s at %s", spec.Path, spec.Ref)
+			break
+		}
+		nl, err := reader.ReadByte()
+		if err != nil || nl != '\n' {
+			processErr = NewDeepReviewError("unable to read %s at %s", spec.Path, spec.Ref)
+			break
+		}
+		if err := onBlob(idx, buf); err != nil {
+			processErr = err
+			break
+		}
+	}
+
+	if processErr != nil {
+		cancel()
+	}
+	_, _ = io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+	writeErr := <-writeDone
+
+	if processErr != nil {
+		return processErr
+	}
+	if ctx.Err() != nil {
+		return commandContextError(ctx.Err(), cmd.Args, timeout, CompletedProcess{Stderr: stderrWriter.String()})
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	if waitErr != nil {
+		return NewDeepReviewError("git cat-file --batch failed: %s", firstNonEmptyLine(stderrWriter.String()))
+	}
+	return nil
 }
 
 func PushRefspec(repoPath, gitBin, refspec string) error {

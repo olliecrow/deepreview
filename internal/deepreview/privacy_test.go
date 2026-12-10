@@ -1081,3 +1081,88 @@ func TestSecretHygieneScanTreatsPathspecsLiterally(t *testing.T) {
 		})
 	}
 }
+
+func TestAllSecretRiskyPatternsReturnsPrecomputedSlice(t *testing.T) {
+	got := allSecretRiskyPatterns()
+	if len(got) != len(combinedSecretRiskyPatterns) || len(got) == 0 {
+		t.Fatalf("unexpected precomputed pattern slice len=%d", len(got))
+	}
+	if &got[0] != &combinedSecretRiskyPatterns[0] {
+		t.Fatal("expected allSecretRiskyPatterns to return precomputed slice without reallocating")
+	}
+}
+
+func TestSecretHygieneScanUsesSingleUnifiedDiffForMultipleTextFiles(t *testing.T) {
+	o, repoPath, sourceSHA := newPrivacyScanOrchestrator(t)
+	repoParent := filepath.Dir(repoPath)
+
+	runGitTest(t, repoParent, "-C", repoPath, "checkout", "-B", "candidate", sourceSHA)
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("file-%d.txt", i)
+		if err := os.WriteFile(filepath.Join(repoPath, name), []byte(fmt.Sprintf("clean line %d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGitTest(t, repoParent, "-C", repoPath, "add", "-A")
+	runGitTest(t, repoParent, "-C", repoPath, "commit", "-m", "add five clean files")
+
+	diffLog := filepath.Join(t.TempDir(), "diff-count.log")
+	fakeGit := filepath.Join(t.TempDir(), "counting-git.sh")
+	writeShellScript(t, fakeGit, "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--unified=0\" ]; then\n    printf 'diff\\n' >> "+shellSingleQuote(diffLog)+"\n    break\n  fi\ndone\nexec git \"$@\"\n")
+	o.config.GitBin = fakeGit
+
+	if err := o.secretHygieneScan("candidate"); err != nil {
+		t.Fatalf("secretHygieneScan failed: %v", err)
+	}
+	data, err := os.ReadFile(diffLog)
+	if err != nil {
+		t.Fatalf("read diff count log: %v", err)
+	}
+	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 unified diff call for 5 text files, got %d", len(calls))
+	}
+}
+
+func TestSecretHygieneScanStreamsMultipleBinaryFilesViaCatFileBatch(t *testing.T) {
+	o, repoPath, sourceSHA := newPrivacyScanOrchestrator(t)
+	repoParent := filepath.Dir(repoPath)
+
+	runGitTest(t, repoParent, "-C", repoPath, "checkout", "-B", "candidate", sourceSHA)
+	if err := os.WriteFile(filepath.Join(repoPath, "a.bin"), []byte("clean\x00one\x00ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "b.bin"), []byte("clean\x00two\x00ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoParent, "-C", repoPath, "add", "a.bin", "b.bin")
+	runGitTest(t, repoParent, "-C", repoPath, "commit", "-m", "add two clean binaries")
+
+	batchLog := filepath.Join(t.TempDir(), "batch.log")
+	fakeGit := filepath.Join(t.TempDir(), "batch-git.sh")
+	writeShellScript(t, fakeGit, "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--batch\" ]; then\n    printf 'batch\\n' >> "+shellSingleQuote(batchLog)+"\n    break\n  fi\ndone\nexec git \"$@\"\n")
+	o.config.GitBin = fakeGit
+
+	if err := o.secretHygieneScan("candidate"); err != nil {
+		t.Fatalf("expected clean multi-binary scan to pass, got %v", err)
+	}
+	if _, err := os.Stat(batchLog); err != nil {
+		t.Fatalf("expected git cat-file --batch to be used for multiple binary files: %v", err)
+	}
+
+	// Now modify both binaries with a new secret in b.bin and verify detection.
+	payload := strings.Join([]string{"", "home", "privatefixture", "leak"}, "/")
+	if err := os.WriteFile(filepath.Join(repoPath, "a.bin"), []byte("clean\x00one-v2\x00ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "b.bin"), []byte("prefix\x00"+payload+"\x00suffix"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repoParent, "-C", repoPath, "add", "a.bin", "b.bin")
+	runGitTest(t, repoParent, "-C", repoPath, "commit", "-m", "modify two binaries")
+
+	err := o.secretHygieneScan("candidate")
+	if err == nil || !strings.Contains(err.Error(), "local path pattern matched in b.bin") {
+		t.Fatalf("expected batch binary scan to reject secret in b.bin, got %v", err)
+	}
+}
