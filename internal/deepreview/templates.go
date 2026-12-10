@@ -62,23 +62,9 @@ func RenderTemplate(text string, variables map[string]string) (string, error) {
 		return "", NewDeepReviewError("missing template variables: %s", strings.Join(missing, ", "))
 	}
 
-	rendered := text
-	for key, value := range variables {
-		rendered = strings.ReplaceAll(rendered, "{{"+key+"}}", value)
-	}
-
-	unresolvedSet := map[string]struct{}{}
-	for _, m := range templateVarRe.FindAllStringSubmatch(rendered, -1) {
-		unresolvedSet[m[1]] = struct{}{}
-	}
-	if len(unresolvedSet) > 0 {
-		unresolved := make([]string, 0, len(unresolvedSet))
-		for key := range unresolvedSet {
-			unresolved = append(unresolved, key)
-		}
-		sort.Strings(unresolved)
-		return "", NewDeepReviewError("unresolved template variables after rendering: %s", strings.Join(unresolved, ", "))
-	}
-
+	rendered := templateVarRe.ReplaceAllStringFunc(text, func(match string) string {
+		key := match[2 : len(match)-2]
+		return variables[key]
+	})
 	return rendered, nil
 }

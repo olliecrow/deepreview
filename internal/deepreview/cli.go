@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1443,21 +1442,13 @@ type completionReviewSnapshot struct {
 
 func readCompletionReviewSnapshot(runRoot string) completionReviewSnapshot {
 	snapshot := completionReviewSnapshot{}
-	if strings.TrimSpace(runRoot) == "" {
-		return snapshot
-	}
-	recordPaths, err := filepath.Glob(filepath.Join(runRoot, "round-*", "round.json"))
+	records, err := discoverCompletedRoundRecords(runRoot)
 	if err != nil {
 		return snapshot
 	}
-	sort.Strings(recordPaths)
-	for _, recordPath := range recordPaths {
-		record, err := readRoundRecord(recordPath)
-		if err != nil {
-			continue
-		}
+	for _, item := range records {
 		snapshot.CompletedRounds++
-		snapshot.FinalStatus = record.Status
+		snapshot.FinalStatus = item.Record.Status
 		snapshot.HasFinalStatus = true
 	}
 	return snapshot

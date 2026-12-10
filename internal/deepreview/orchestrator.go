@@ -1,11 +1,14 @@
 package deepreview
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -2000,6 +2003,11 @@ func (o *Orchestrator) runExecuteStage(
 				o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 				return RoundStatus{}, "", err
 			}
+			if err := verifyExecutePromptOneReadOnly(executeWorktree, o.config.GitBin, candidateHead); err != nil {
+				o.reporter.StageFinished(stageName, roundPtr(round), false, progressMessage(err))
+				o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
+				return RoundStatus{}, "", err
+			}
 		}
 		o.reporter.StageFinished(stageName, roundPtr(round), true, "completed")
 	}
@@ -2012,7 +2020,15 @@ func (o *Orchestrator) runExecuteStage(
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
+	if err := requireNonEmptyRoundArtifact(roundDir, "round-summary.md", "round summary"); err != nil {
+		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
+		return RoundStatus{}, "", err
+	}
 	if err := copyBoundedArtifact(roundDir, "round-verification.md", executeWorktree, filepath.Join(".deepreview", "artifacts", "round-verification.md")); err != nil {
+		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
+		return RoundStatus{}, "", err
+	}
+	if err := requireNonEmptyRoundArtifact(roundDir, "round-verification.md", "round verification"); err != nil {
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
@@ -2415,6 +2431,9 @@ func readRoundStatusFromBytes(b []byte) (RoundStatus, error) {
 	if !ok {
 		return RoundStatus{}, NewDeepReviewError("round status validation failed: decision field is required")
 	}
+	if isJSONNull(decisionRaw) {
+		return RoundStatus{}, NewDeepReviewError("round status validation failed: decision must be a string")
+	}
 	var decision string
 	if err := json.Unmarshal(decisionRaw, &decision); err != nil {
 		return RoundStatus{}, NewDeepReviewError("round status validation failed: decision must be a string")
@@ -2426,6 +2445,9 @@ func readRoundStatusFromBytes(b []byte) (RoundStatus, error) {
 	reasonRaw, ok := raw["reason"]
 	if !ok {
 		return RoundStatus{}, NewDeepReviewError("round status validation failed: reason field is required")
+	}
+	if isJSONNull(reasonRaw) {
+		return RoundStatus{}, NewDeepReviewError("round status validation failed: reason must be a string")
 	}
 	var reason string
 	if err := json.Unmarshal(reasonRaw, &reason); err != nil {
@@ -2442,17 +2464,23 @@ func readRoundStatusFromBytes(b []byte) (RoundStatus, error) {
 	}
 
 	if confidenceRaw, ok := raw["confidence"]; ok {
+		if isJSONNull(confidenceRaw) {
+			return RoundStatus{}, NewDeepReviewError("round status validation failed: confidence must be numeric")
+		}
 		var confidence float64
 		if err := json.Unmarshal(confidenceRaw, &confidence); err != nil {
 			return RoundStatus{}, NewDeepReviewError("round status validation failed: confidence must be numeric")
 		}
-		if confidence < 0.0 || confidence > 1.0 {
+		if math.IsNaN(confidence) || math.IsInf(confidence, 0) || confidence < 0.0 || confidence > 1.0 {
 			return RoundStatus{}, NewDeepReviewError("round status validation failed: confidence must be between 0.0 and 1.0")
 		}
 		status.Confidence = &confidence
 	}
 
 	if nextFocusRaw, ok := raw["next_focus"]; ok {
+		if isJSONNull(nextFocusRaw) {
+			return RoundStatus{}, NewDeepReviewError("round status validation failed: next_focus must be a string")
+		}
 		var nextFocus string
 		if err := json.Unmarshal(nextFocusRaw, &nextFocus); err != nil {
 			return RoundStatus{}, NewDeepReviewError("round status validation failed: next_focus must be a string")
@@ -2461,6 +2489,10 @@ func readRoundStatusFromBytes(b []byte) (RoundStatus, error) {
 	}
 
 	return status, nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 func (o *Orchestrator) secretHygieneScan(candidateBranch string) error {
@@ -2865,8 +2897,14 @@ func readPromptDeliveryResult(path string, expectedMode string) (promptDeliveryR
 		return promptDeliveryResult{}, err
 	}
 	var result promptDeliveryResult
-	if err := json.Unmarshal(body, &result); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil {
 		return promptDeliveryResult{}, WrapDeepReviewError("invalid delivery result %s: %w", path, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return promptDeliveryResult{}, NewDeepReviewError("invalid delivery result %s: unexpected trailing JSON content", path)
 	}
 	result.Mode = strings.TrimSpace(result.Mode)
 	result.DeliveryBranch = strings.TrimSpace(result.DeliveryBranch)
@@ -3331,17 +3369,9 @@ func (o *Orchestrator) deliverPR(defaultBranch, candidateBranch string, summarie
 	if err := assertPublicTextSafe(prBody, "pr body"); err != nil {
 		return DeliveryResult{}, err
 	}
-	prTitleBasePath := filepath.Join(o.runRoot, "pr-title.base.txt")
 	prTitlePath := filepath.Join(o.runRoot, "pr-title.txt")
-	prBodyBasePath := filepath.Join(o.runRoot, "pr-body.base.md")
 	prBodyPath := filepath.Join(o.runRoot, "pr-body.md")
-	if err := writePrivateFile(prTitleBasePath, []byte(prTitle+"\n")); err != nil {
-		return DeliveryResult{}, err
-	}
 	if err := writePrivateFile(prTitlePath, []byte(prTitle+"\n")); err != nil {
-		return DeliveryResult{}, err
-	}
-	if err := writePrivateFile(prBodyBasePath, []byte(prBody)); err != nil {
 		return DeliveryResult{}, err
 	}
 	if err := writePrivateFile(prBodyPath, []byte(prBody)); err != nil {
@@ -3922,21 +3952,51 @@ func (o *Orchestrator) writeFinalSummary(delivery DeliveryResult, summaries []st
 
 var writeFinalSummaryFile = writePrivateFile
 
-func (o *Orchestrator) discoverCompletedRoundSummaries() ([]string, error) {
-	recordPaths, err := filepath.Glob(filepath.Join(o.runRoot, "round-*", "round.json"))
+type completedRoundRecord struct {
+	RecordPath string
+	RoundDir   string
+	Record     RoundRecord
+}
+
+func discoverCompletedRoundRecords(runRoot string) ([]completedRoundRecord, error) {
+	if strings.TrimSpace(runRoot) == "" {
+		return nil, nil
+	}
+	recordPaths, err := filepath.Glob(filepath.Join(runRoot, "round-*", "round.json"))
 	if err != nil {
 		return nil, err
 	}
 	sort.Strings(recordPaths)
-
-	summaries := make([]string, 0, len(recordPaths))
+	records := make([]completedRoundRecord, 0, len(recordPaths))
 	for _, recordPath := range recordPaths {
 		record, err := readRoundRecord(recordPath)
 		if err != nil {
 			continue
 		}
-		summaryPath := filepath.Join(filepath.Dir(recordPath), record.Summary)
-		if _, err := readFileFromRoot(filepath.Dir(recordPath), record.Summary); err != nil {
+		records = append(records, completedRoundRecord{
+			RecordPath: recordPath,
+			RoundDir:   filepath.Dir(recordPath),
+			Record:     record,
+		})
+	}
+	sort.SliceStable(records, func(i, j int) bool {
+		if records[i].Record.Round != records[j].Record.Round {
+			return records[i].Record.Round < records[j].Record.Round
+		}
+		return records[i].RecordPath < records[j].RecordPath
+	})
+	return records, nil
+}
+
+func (o *Orchestrator) discoverCompletedRoundSummaries() ([]string, error) {
+	records, err := discoverCompletedRoundRecords(o.runRoot)
+	if err != nil {
+		return nil, err
+	}
+	summaries := make([]string, 0, len(records))
+	for _, item := range records {
+		summaryPath := filepath.Join(item.RoundDir, item.Record.Summary)
+		if _, err := readFileFromRoot(item.RoundDir, item.Record.Summary); err != nil {
 			continue
 		}
 		summaries = append(summaries, summaryPath)

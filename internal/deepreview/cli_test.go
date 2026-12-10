@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -1552,5 +1553,35 @@ func TestPrintCompletionSummaryNotesRetainedRawLogs(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "raw codex logs: retained") {
 		t.Fatalf("expected retained raw logs note in completion summary, got:\n%s", stdout)
+	}
+}
+
+func TestReadCompletionReviewSnapshotSortsRoundsNumerically(t *testing.T) {
+	runRoot := t.TempDir()
+	for _, tc := range []struct {
+		dir    string
+		round  int
+		reason string
+	}{
+		{dir: "round-02", round: 2, reason: "round two"},
+		{dir: "round-11", round: 11, reason: "round eleven"},
+		{dir: "round-100", round: 100, reason: "round one hundred"},
+	} {
+		dirPath := filepath.Join(runRoot, tc.dir)
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		payload := fmt.Sprintf(`{"round":%d,"summary":"round-summary.md","status":{"decision":"stop","reason":%q}}`, tc.round, tc.reason)
+		if err := os.WriteFile(filepath.Join(dirPath, "round.json"), []byte(payload+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snapshot := readCompletionReviewSnapshot(runRoot)
+	if snapshot.CompletedRounds != 3 {
+		t.Fatalf("expected 3 completed rounds, got %d", snapshot.CompletedRounds)
+	}
+	if !snapshot.HasFinalStatus || snapshot.FinalStatus.Reason != "round one hundred" {
+		t.Fatalf("expected round 100 to sort last, got %+v", snapshot.FinalStatus)
 	}
 }

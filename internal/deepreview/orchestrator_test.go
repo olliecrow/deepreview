@@ -2178,3 +2178,68 @@ func TestWatchdogParentCancelWinsOverInactivityTick(t *testing.T) {
 		t.Fatalf("expected interrupt error when parent is canceled, got %v", err)
 	}
 }
+
+func TestDiscoverCompletedRoundSummariesSortsNumerically(t *testing.T) {
+	runRoot := t.TempDir()
+	for _, tc := range []struct {
+		dir   string
+		round int
+	}{
+		{dir: "round-100", round: 100},
+		{dir: "round-11", round: 11},
+		{dir: "round-02", round: 2},
+	} {
+		dirPath := filepath.Join(runRoot, tc.dir)
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirPath, "round-summary.md"), []byte("# summary\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		payload := fmt.Sprintf(`{"round":%d,"summary":"round-summary.md","status":{"decision":"continue","reason":"ok"}}`, tc.round)
+		if err := os.WriteFile(filepath.Join(dirPath, "round.json"), []byte(payload+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orchestrator := &Orchestrator{runRoot: runRoot}
+	summaries, err := orchestrator.discoverCompletedRoundSummaries()
+	if err != nil {
+		t.Fatalf("discoverCompletedRoundSummaries failed: %v", err)
+	}
+	want := []string{
+		filepath.Join(runRoot, "round-02", "round-summary.md"),
+		filepath.Join(runRoot, "round-11", "round-summary.md"),
+		filepath.Join(runRoot, "round-100", "round-summary.md"),
+	}
+	if len(summaries) != len(want) {
+		t.Fatalf("expected %d summaries, got %v", len(want), summaries)
+	}
+	for i := range want {
+		if summaries[i] != want[i] {
+			t.Fatalf("summary[%d] = %q, want %q", i, summaries[i], want[i])
+		}
+	}
+}
+
+func TestReadRoundStatusRejectsNullConfidence(t *testing.T) {
+	for _, payload := range []string{
+		`{"decision":"stop","reason":"done","confidence":null}`,
+		`{"decision":null,"reason":"done"}`,
+		`{"decision":"stop","reason":null}`,
+		`{"decision":"stop","reason":"done","next_focus":null}`,
+	} {
+		if _, err := readRoundStatusFromBytes([]byte(payload)); err == nil {
+			t.Fatalf("expected error for payload %s", payload)
+		}
+	}
+}
+
+func TestReadPromptDeliveryResultRejectsUnknownFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "delivery-result.json")
+	if err := os.WriteFile(path, []byte(`{"mode":"pr","incomplete":false,"extra_field":"unexpected"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPromptDeliveryResult(path, ModePR); err == nil {
+		t.Fatal("expected unknown field in delivery-result.json to be rejected")
+	}
+}

@@ -2,7 +2,10 @@ package deepreview
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -19,12 +22,31 @@ type triageItem struct {
 	Evidence    string `json:"evidence"`
 }
 
+var (
+	reviewMaterialFindingsLineRe = regexp.MustCompile(`^material_findings_found:[ \t]*` + "`?" + `(yes|no)` + "`?" + `$`)
+	reviewMergeReadinessLineRe   = regexp.MustCompile(`^merge_readiness:[ \t]*` + "`?" + `(ready|needs_fixes)` + "`?" + `$`)
+)
+
 func validateReviewReport(path string) error {
 	body, err := readFileFromRoot(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
-		return NewDeepReviewError("independent review report missing: %s", path)
+		if errors.Is(err, os.ErrNotExist) {
+			return WrapDeepReviewError("independent review report missing: %s: %w", path, err)
+		}
+		return WrapDeepReviewError("independent review report unreadable: %s: %w", path, err)
 	}
 	return validateReviewReportText(string(body))
+}
+
+func normalizeReviewVerdictLine(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
+		trimmed = strings.TrimSpace(trimmed[2:])
+	}
+	if len(trimmed) >= 2 && strings.HasPrefix(trimmed, "`") && strings.HasSuffix(trimmed, "`") {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	return trimmed
 }
 
 func validateReviewReportText(text string) error {
@@ -32,10 +54,21 @@ func validateReviewReportText(text string) error {
 	if text == "" {
 		return NewDeepReviewError("independent review report is empty")
 	}
-	if !strings.Contains(text, "material_findings_found: yes") && !strings.Contains(text, "material_findings_found: no") {
+	hasMaterialFindings := false
+	hasMergeReadiness := false
+	for _, rawLine := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line := normalizeReviewVerdictLine(rawLine)
+		if reviewMaterialFindingsLineRe.MatchString(line) {
+			hasMaterialFindings = true
+		}
+		if reviewMergeReadinessLineRe.MatchString(line) {
+			hasMergeReadiness = true
+		}
+	}
+	if !hasMaterialFindings {
 		return NewDeepReviewError("independent review report missing material_findings_found verdict")
 	}
-	if !strings.Contains(text, "merge_readiness: ready") && !strings.Contains(text, "merge_readiness: needs_fixes") {
+	if !hasMergeReadiness {
 		return NewDeepReviewError("independent review report missing merge_readiness verdict")
 	}
 	return nil
@@ -44,7 +77,10 @@ func validateReviewReportText(text string) error {
 func validateTriageDecisionFile(path string) error {
 	body, err := readFileFromRoot(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
-		return NewDeepReviewError("triage decision missing: %s", path)
+		if errors.Is(err, os.ErrNotExist) {
+			return WrapDeepReviewError("triage decision missing: %s: %w", path, err)
+		}
+		return WrapDeepReviewError("triage decision unreadable: %s: %w", path, err)
 	}
 	if strings.TrimSpace(string(body)) == "" {
 		return NewDeepReviewError("triage decision is empty: %s", path)
@@ -116,15 +152,41 @@ func persistValidatedTriageAndPlan(srcRoot, dstRoot string) error {
 		srcRel  string
 		dstRel  string
 		missing string
+		invalid string
 	}{
-		{filepath.Join(".deepreview", "artifacts", "round-triage.md"), "round-triage.md", "execute prompt 1 triage markdown missing"},
-		{filepath.Join(".deepreview", "artifacts", "round-triage.json"), "round-triage.json", "execute prompt 1 triage decision missing"},
-		{filepath.Join(".deepreview", "artifacts", "round-plan.md"), "round-plan.md", "execute prompt 1 plan missing"},
+		{
+			filepath.Join(".deepreview", "artifacts", "round-triage.md"),
+			"round-triage.md",
+			"execute prompt 1 triage markdown missing",
+			"execute prompt 1 triage markdown invalid",
+		},
+		{
+			filepath.Join(".deepreview", "artifacts", "round-triage.json"),
+			"round-triage.json",
+			"execute prompt 1 triage decision missing",
+			"execute prompt 1 triage decision invalid",
+		},
+		{
+			filepath.Join(".deepreview", "artifacts", "round-plan.md"),
+			"round-plan.md",
+			"execute prompt 1 plan missing",
+			"execute prompt 1 plan invalid",
+		},
 	}
 	for _, item := range copies {
 		if err := copyBoundedArtifact(dstRoot, item.dstRel, srcRoot, item.srcRel); err != nil {
-			return NewDeepReviewError("%s", item.missing)
+			if errors.Is(err, os.ErrNotExist) {
+				return WrapDeepReviewError("%s: %w", item.missing, err)
+			}
+			return WrapDeepReviewError("%s: %w", item.invalid, err)
 		}
+	}
+	triageBody, err := readFileFromRoot(dstRoot, "round-triage.md")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(triageBody)) == "" {
+		return NewDeepReviewError("execute prompt 1 triage markdown is empty")
 	}
 	if err := validateTriageDecisionFile(filepath.Join(dstRoot, "round-triage.json")); err != nil {
 		return err
@@ -135,6 +197,39 @@ func persistValidatedTriageAndPlan(srcRoot, dstRoot string) error {
 	}
 	if strings.TrimSpace(string(body)) == "" {
 		return NewDeepReviewError("execute prompt 1 plan is empty")
+	}
+	return nil
+}
+
+func verifyExecutePromptOneReadOnly(worktreePath, gitBin, baselineHead string) error {
+	headAfter, err := RevParse(worktreePath, gitBin, "HEAD")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(headAfter) != strings.TrimSpace(baselineHead) {
+		return NewDeepReviewError(
+			"execute prompt 1 must not modify git HEAD (expected %s, got %s)",
+			shortSHA(baselineHead),
+			shortSHA(headAfter),
+		)
+	}
+	changed, err := HasUncommittedChanges(worktreePath, gitBin)
+	if err != nil {
+		return err
+	}
+	if changed {
+		return NewDeepReviewError("execute prompt 1 must leave the worktree clean before prompt 2: %s", worktreePath)
+	}
+	return nil
+}
+
+func requireNonEmptyRoundArtifact(roundDir, name, label string) error {
+	body, err := readFileFromRoot(roundDir, name)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(body)) == "" {
+		return NewDeepReviewError("execute %s is empty", label)
 	}
 	return nil
 }

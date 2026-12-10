@@ -119,7 +119,7 @@ func readFileFromRoot(root, rel string) ([]byte, error) {
 	file, err := openFromRoot(rootFile, rel, unix.O_NONBLOCK)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, NewDeepReviewError("file does not exist: %s", rel)
+			return nil, wrapDeepReviewErrorCause(err, "file does not exist: %s", rel)
 		}
 		return nil, err
 	}
