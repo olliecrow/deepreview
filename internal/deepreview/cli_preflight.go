@@ -214,6 +214,8 @@ func buildDoctorChecks(o *Orchestrator) []doctorCheck {
 	}
 
 	sourceRef := "refs/heads/" + cfg.SourceBranch
+	prefetchedRemoteRef := ""
+	prefetchedRemoteSHA := ""
 	lsRemote, lsRemoteErr := inspectRemote(cfg.GitBin, o.repoIdentity.CloneSource, sourceRef, 30*time.Second)
 	if lsRemoteErr != nil {
 		checks = append(checks, doctorCheck{
@@ -228,13 +230,23 @@ func buildDoctorChecks(o *Orchestrator) []doctorCheck {
 			Detail: firstOutputLine(lsRemote.Stdout, lsRemote.Stderr),
 		})
 	} else {
+		if fields := strings.Fields(lsRemote.Stdout); len(fields) > 0 && strings.TrimSpace(fields[0]) != "" {
+			prefetchedRemoteRef = "origin/" + cfg.SourceBranch
+			prefetchedRemoteSHA = fields[0]
+		}
 		checks = append(checks, doctorCheck{
 			Name:   "remote source branch reachable",
 			Passed: true,
 			Detail: fmt.Sprintf("%s (%s)", cfg.SourceBranch, o.repoIdentity.CloneSource),
 		})
 	}
-	if err := validateLocalBranchReadyForRemoteReview(cfg.GitBin, cfg.Repo, cfg.SourceBranch); err != nil {
+	if err := validateLocalBranchReadyForRemoteReviewWithRemoteSHA(
+		cfg.GitBin,
+		cfg.Repo,
+		cfg.SourceBranch,
+		prefetchedRemoteRef,
+		prefetchedRemoteSHA,
+	); err != nil {
 		checks = append(checks, doctorCheck{
 			Name:   "local source branch ready for review",
 			Passed: false,
@@ -245,6 +257,58 @@ func buildDoctorChecks(o *Orchestrator) []doctorCheck {
 			Name:   "local source branch ready for review",
 			Passed: true,
 			Detail: "ready",
+		})
+	}
+
+	if identity, err := ResolveCommitIdentity(cfg.GitBin, cfg.Repo); err != nil {
+		checks = append(checks, doctorCheck{
+			Name:   "git commit identity",
+			Passed: false,
+			Detail: err.Error(),
+		})
+	} else if err := validatePublicCommitIdentity(identity); err != nil {
+		checks = append(checks, doctorCheck{
+			Name:   "git commit identity",
+			Passed: false,
+			Detail: err.Error(),
+		})
+	} else {
+		checks = append(checks, doctorCheck{
+			Name:   "git commit identity",
+			Passed: true,
+			Detail: "approved for public delivery",
+		})
+	}
+
+	if active, stale, record, err := inspectRunLock(o.runLockFilePath()); err != nil {
+		checks = append(checks, doctorCheck{
+			Name:   "repo+branch run lock",
+			Passed: false,
+			Detail: err.Error(),
+		})
+	} else if active {
+		detail := "active run lock present"
+		if record.PID > 0 && strings.TrimSpace(record.RunID) != "" {
+			detail = fmt.Sprintf("active run lock held by pid %d (run_id=%s)", record.PID, record.RunID)
+		} else if record.PID > 0 {
+			detail = fmt.Sprintf("active run lock held by pid %d", record.PID)
+		}
+		checks = append(checks, doctorCheck{
+			Name:   "repo+branch run lock",
+			Passed: false,
+			Detail: detail,
+		})
+	} else if stale {
+		checks = append(checks, doctorCheck{
+			Name:   "repo+branch run lock",
+			Passed: true,
+			Detail: "stale lock detected; next run will reclaim",
+		})
+	} else {
+		checks = append(checks, doctorCheck{
+			Name:   "repo+branch run lock",
+			Passed: true,
+			Detail: "no active run",
 		})
 	}
 
@@ -292,10 +356,25 @@ func runDryRunCommand(args []string) int {
 }
 func printDryRunPlan(out io.Writer, o *Orchestrator) {
 	cfg := o.config
+	launcherLabel := "unavailable"
+	if launcher, err := o.codexRunner.resolveLauncher(); err == nil {
+		launcherLabel = launcher.Display
+	} else {
+		launcherLabel = fmt.Sprintf("unavailable (%s)", err.Error())
+	}
+	policy := o.promptWatchdogPolicy()
+	inactivityLabel := "disabled"
+	if policy.inactivity > 0 {
+		inactivityLabel = policy.inactivity.String()
+	}
+
 	fmt.Fprintln(out, "deepreview dry-run")
 	fmt.Fprintf(out, "repo: %s\n", o.repoIdentity.Slug())
 	fmt.Fprintf(out, "source branch: %s\n", cfg.SourceBranch)
 	fmt.Fprintf(out, "mode: %s\n", cfg.Mode)
+	fmt.Fprintf(out, "codex launcher: %s\n", launcherLabel)
+	fmt.Fprintf(out, "inactivity timeout: %s\n", inactivityLabel)
+	fmt.Fprintf(out, "max restarts: %d\n", policy.maxRestarts)
 	fmt.Fprintf(out, "repository execution trust: %s\n", repositoryTrustStatus(cfg.TrustRepo))
 	fmt.Fprintln(out, "dry-run does not execute repository instructions, tests, hooks, filters, or policy scripts.")
 	fmt.Fprintf(out, "concurrency: %d\n", cfg.Concurrency)

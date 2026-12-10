@@ -157,6 +157,10 @@ func inferSourceBranchFromState(state *LocalGitHubRepoState) (string, error) {
 }
 
 func ensureExplicitSourceBranchReadyForRemoteReview(gitBin, resolvedRepo, explicitBranch string, cwdState *LocalGitHubRepoState) error {
+	return ensureExplicitSourceBranchReadyForRemoteReviewWithRemoteSHA(gitBin, resolvedRepo, explicitBranch, cwdState, "", "")
+}
+
+func ensureExplicitSourceBranchReadyForRemoteReviewWithRemoteSHA(gitBin, resolvedRepo, explicitBranch string, cwdState *LocalGitHubRepoState, prefetchedRemoteRef, prefetchedRemoteSHA string) error {
 	branch := strings.TrimSpace(explicitBranch)
 	if branch == "" {
 		return nil
@@ -181,10 +185,14 @@ func ensureExplicitSourceBranchReadyForRemoteReview(gitBin, resolvedRepo, explic
 	if stateForBranch.CurrentBranch != branch {
 		return nil
 	}
-	return ensureBranchReadyForRemoteReview(gitBin, stateForBranch, branch)
+	return ensureBranchReadyForRemoteReviewWithRemoteSHA(gitBin, stateForBranch, branch, prefetchedRemoteRef, prefetchedRemoteSHA)
 }
 
 func validateLocalBranchReadyForRemoteReview(gitBin, resolvedRepo, sourceBranch string) error {
+	return validateLocalBranchReadyForRemoteReviewWithRemoteSHA(gitBin, resolvedRepo, sourceBranch, "", "")
+}
+
+func validateLocalBranchReadyForRemoteReviewWithRemoteSHA(gitBin, resolvedRepo, sourceBranch, prefetchedRemoteRef, prefetchedRemoteSHA string) error {
 	cwdState, err := detectLocalRepoState(gitBin, ".")
 	if err != nil {
 		return err
@@ -196,10 +204,14 @@ func validateLocalBranchReadyForRemoteReview(gitBin, resolvedRepo, sourceBranch 
 	// Share repo/branch inference across command surfaces, and only enforce
 	// readiness when the resolved source branch matches the current local branch
 	// context for the same repository.
-	return ensureExplicitSourceBranchReadyForRemoteReview(gitBin, resolvedRepo, sourceBranch, cwdState)
+	return ensureExplicitSourceBranchReadyForRemoteReviewWithRemoteSHA(gitBin, resolvedRepo, sourceBranch, cwdState, prefetchedRemoteRef, prefetchedRemoteSHA)
 }
 
 func ensureBranchReadyForRemoteReview(gitBin string, state *LocalGitHubRepoState, branch string) error {
+	return ensureBranchReadyForRemoteReviewWithRemoteSHA(gitBin, state, branch, "", "")
+}
+
+func ensureBranchReadyForRemoteReviewWithRemoteSHA(gitBin string, state *LocalGitHubRepoState, branch, prefetchedRemoteRef, prefetchedRemoteSHA string) error {
 	if state == nil {
 		return NewDeepReviewError("unable to validate local branch readiness: no local repository context")
 	}
@@ -222,9 +234,14 @@ func ensureBranchReadyForRemoteReview(gitBin string, state *LocalGitHubRepoState
 	if err != nil {
 		return err
 	}
-	upstreamSHA, err := remoteRefSHAWithInspector(inspector, state.Path, upstreamRef)
-	if err != nil {
-		return err
+	var upstreamSHA string
+	if trimmedSHA := strings.TrimSpace(prefetchedRemoteSHA); trimmedSHA != "" && upstreamRef == prefetchedRemoteRef {
+		upstreamSHA = trimmedSHA
+	} else {
+		upstreamSHA, err = remoteRefSHAWithInspector(inspector, state.Path, upstreamRef)
+		if err != nil {
+			return err
+		}
 	}
 	if localSHA == upstreamSHA {
 		return nil

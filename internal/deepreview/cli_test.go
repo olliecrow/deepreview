@@ -1671,3 +1671,214 @@ func TestCompletionScriptScopesFlagsPerCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorChecksCommitIdentityAndNeverEchoesPrivateEmail(t *testing.T) {
+	repo := createSyncedGitHubLikeRepo(t, "feature/test")
+	t.Setenv("DEEPREVIEW_WORKSPACE_ROOT", t.TempDir())
+	toolDir := t.TempDir()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+	writeFakeMulticodexTool(t, toolDir)
+	t.Setenv("PATH", toolDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+	t.Setenv("DEEPREVIEW_GIT_BIN", gitPath)
+	t.Setenv("DEEPREVIEW_GH_BIN", writeFakeTool(t, toolDir, "gh"))
+	t.Setenv("SHELL", "")
+
+	privateEmail := "private-user" + "@" + "corp-domain.test"
+	runGitCommand(t, repo, "config", "user.email", privateEmail)
+	runGitCommand(t, repo, "config", "user.name", "Private Tester")
+
+	withWorkingDir(t, repo, func() {
+		code, stdout, stderr := captureCommandOutput(t, func() int {
+			return runDoctorCommand([]string{})
+		})
+		if code != 1 {
+			t.Fatalf("expected doctor to fail on private email, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "[fail] git commit identity") {
+			t.Fatalf("expected failed git commit identity check, got:\n%s", stdout)
+		}
+		if strings.Contains(stdout, privateEmail) || strings.Contains(stderr, privateEmail) {
+			t.Fatalf("doctor leaked private email in output:\nstdout=%s\nstderr=%s", stdout, stderr)
+		}
+	})
+
+	noreplyEmail := "12345+dev" + "@" + "users.noreply.github.com"
+	runGitCommand(t, repo, "config", "user.email", noreplyEmail)
+	withWorkingDir(t, repo, func() {
+		code, stdout, stderr := captureCommandOutput(t, func() int {
+			return runDoctorCommand([]string{})
+		})
+		if code != 0 {
+			t.Fatalf("expected doctor to pass with noreply email, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "[ok] git commit identity - approved for public delivery") {
+			t.Fatalf("expected approved git commit identity detail, got:\n%s", stdout)
+		}
+		if strings.Contains(stdout, noreplyEmail) {
+			t.Fatalf("doctor should not echo email address on pass, got:\n%s", stdout)
+		}
+	})
+}
+
+func TestDoctorChecksRunLockStatesWithoutMutatingDisk(t *testing.T) {
+	repo := createSyncedGitHubLikeRepo(t, "feature/test")
+	workspace := t.TempDir()
+	t.Setenv("DEEPREVIEW_WORKSPACE_ROOT", workspace)
+	toolDir := t.TempDir()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+	writeFakeMulticodexTool(t, toolDir)
+	t.Setenv("PATH", toolDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+	t.Setenv("DEEPREVIEW_GIT_BIN", gitPath)
+	t.Setenv("DEEPREVIEW_GH_BIN", writeFakeTool(t, toolDir, "gh"))
+	t.Setenv("SHELL", "")
+
+	var lockPath string
+	withWorkingDir(t, repo, func() {
+		parsed, err := parseDoctorArgs([]string{}, time.Now())
+		if err != nil {
+			t.Fatalf("parseDoctorArgs failed: %v", err)
+		}
+		orch, err := NewOrchestrator(parsed.Config, &NullProgressReporter{})
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		lockPath = orch.runLockFilePath()
+
+		// 1. Missing lock: ok + no disk mutation
+		code, stdout, stderr := captureCommandOutput(t, func() int {
+			return runDoctorCommand([]string{})
+		})
+		if code != 0 {
+			t.Fatalf("expected doctor pass with no lock, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "[ok] repo+branch run lock - no active run") {
+			t.Fatalf("expected no active run detail, got:\n%s", stdout)
+		}
+		if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
+			t.Fatalf("expected doctor not to create lock files/dirs, err=%v entries=%d", err, len(entries))
+		}
+
+		// 2. Stale lock (dead PID): ok with stale notice
+		if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stalePayload := `{"run_id":"stale-run","pid":99999999,"repo":"example-org/example-repo","source_branch":"feature/test","created_at":"2026-01-01T00:00:00Z"}`
+		if err := os.WriteFile(lockPath, []byte(stalePayload+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr = captureCommandOutput(t, func() int {
+			return runDoctorCommand([]string{})
+		})
+		if code != 0 {
+			t.Fatalf("expected doctor pass with stale lock, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "[ok] repo+branch run lock - stale lock detected; next run will reclaim") {
+			t.Fatalf("expected stale lock detail, got:\n%s", stdout)
+		}
+
+		// 3. Active lock (live PID): fail
+		activePayload := fmt.Sprintf(`{"run_id":"live-run","pid":%d,"repo":"example-org/example-repo","source_branch":"feature/test","created_at":"2026-01-01T00:00:00Z"}`, os.Getpid())
+		if err := os.WriteFile(lockPath, []byte(activePayload+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr = captureCommandOutput(t, func() int {
+			return runDoctorCommand([]string{})
+		})
+		if code != 1 {
+			t.Fatalf("expected doctor fail with active lock, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "[fail] repo+branch run lock") {
+			t.Fatalf("expected failed run lock check, got:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "doctor result: FAIL") {
+			t.Fatalf("expected doctor fail summary, got:\n%s", stdout)
+		}
+	})
+}
+
+func TestDoctorDeduplicatesRemoteLsRemoteCalls(t *testing.T) {
+	repo := createSyncedGitHubLikeRepo(t, "feature/test")
+	t.Setenv("DEEPREVIEW_WORKSPACE_ROOT", t.TempDir())
+	toolDir := t.TempDir()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+	lsRemoteLog := filepath.Join(t.TempDir(), "ls-remote.log")
+	gitWrapper := filepath.Join(toolDir, "git-wrapper")
+	wrapperScript := fmt.Sprintf("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"ls-remote\" ]; then\n    echo ls-remote >> %q\n    break\n  fi\ndone\nexec %q \"$@\"\n", lsRemoteLog, realGit)
+	writeExecutable(t, gitWrapper, wrapperScript)
+
+	writeFakeMulticodexTool(t, toolDir)
+	t.Setenv("PATH", toolDir+string(os.PathListSeparator)+filepath.Dir(realGit))
+	t.Setenv("DEEPREVIEW_GIT_BIN", gitWrapper)
+	t.Setenv("DEEPREVIEW_GH_BIN", writeFakeTool(t, toolDir, "gh"))
+	t.Setenv("SHELL", "")
+
+	withWorkingDir(t, repo, func() {
+		code, stdout, stderr := captureCommandOutput(t, func() int {
+			return runDoctorCommand([]string{})
+		})
+		if code != 0 {
+			t.Fatalf("expected doctor to pass, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+	})
+
+	raw, err := os.ReadFile(lsRemoteLog)
+	if err != nil {
+		t.Fatalf("expected ls-remote log file, err=%v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected doctor to run exactly 1 ls-remote call, got %d:\n%s", len(lines), string(raw))
+	}
+}
+
+func TestDryRunShowsCodexLauncherAndWatchdogSettingsWithoutRunningCodex(t *testing.T) {
+	repo := createSyncedFilesystemRepo(t, "feature/test")
+	workspace := t.TempDir()
+	t.Setenv("DEEPREVIEW_WORKSPACE_ROOT", workspace)
+	toolDir := t.TempDir()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+	codexRanMarker := filepath.Join(t.TempDir(), "codex-ran")
+	multicodexPath := filepath.Join(toolDir, "multicodex")
+	writeExecutable(t, multicodexPath, fmt.Sprintf("#!/bin/sh\necho ran > %q\nexit 1\n", codexRanMarker))
+	t.Setenv("PATH", toolDir)
+	t.Setenv("DEEPREVIEW_GIT_BIN", gitPath)
+	t.Setenv("DEEPREVIEW_REVIEW_INACTIVITY_SECONDS", "120")
+	t.Setenv("DEEPREVIEW_REVIEW_MAX_RESTARTS", "3")
+
+	withWorkingDir(t, t.TempDir(), func() {
+		code, stdout, stderr := captureCommandOutput(t, func() int {
+			return runDryRunCommand([]string{repo, "--mode", "yolo"})
+		})
+		if code != 0 {
+			t.Fatalf("expected dry-run to succeed, got code=%d stdout=\n%s\nstderr=\n%s", code, stdout, stderr)
+		}
+		for _, want := range []string{
+			"codex launcher: multicodex",
+			"inactivity timeout: 2m0s",
+			"max restarts: 3",
+		} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("expected dry-run output to contain %q, got:\n%s", want, stdout)
+			}
+		}
+	})
+
+	if _, err := os.Stat(codexRanMarker); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not execute multicodex/codex")
+	}
+	if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
+		t.Fatalf("dry-run must not mutate workspace, err=%v entries=%d", err, len(entries))
+	}
+}

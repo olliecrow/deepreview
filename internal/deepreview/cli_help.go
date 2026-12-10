@@ -180,6 +180,8 @@ What this checks:
   - launcher auth status is healthy (`+"`multicodex status`"+` or `+"`codex login status`"+`)
   - GitHub auth status is healthy (when mode=pr)
   - source branch is reachable on remote
+  - git commit identity is configured and approved for public delivery
+  - no active repo+branch run lock blocks this target
   - whether --trust-repo is set; this check is informational and does not execute repository scripts
 
 Usage:
@@ -209,7 +211,7 @@ func DryRunHelpText() string {
 Print the planned execution order for a run without mutating anything.
 
 What this prints:
-  - resolved repo, source branch, mode, and key settings
+  - resolved repo, source branch, mode, Codex launcher, watchdog settings, and key settings
   - ordered stage list for prepare, round loop, and delivery
   - execute-stage step order from the configured queue
   - stop conditions and delivery behavior

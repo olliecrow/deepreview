@@ -207,6 +207,23 @@ func lockLooksStale(lockPath string, payload []byte) bool {
 	}
 	return time.Since(info.ModTime()) > 12*time.Hour
 }
+
+// inspectRunLock checks a repo+branch run lock without creating directories or
+// files, so non-mutating commands like doctor can report lock health safely.
+func inspectRunLock(lockPath string) (active bool, stale bool, record runLockRecord, err error) {
+	payload, readErr := os.ReadFile(lockPath)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return false, false, runLockRecord{}, nil
+		}
+		return false, false, runLockRecord{}, readErr
+	}
+	_ = json.Unmarshal(payload, &record)
+	if lockLooksStale(lockPath, payload) {
+		return false, true, record, nil
+	}
+	return true, false, record, nil
+}
 func isPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
