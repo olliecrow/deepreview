@@ -1594,7 +1594,7 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 		if err := EnsureWorktreeOperationalExcludes(worktreePath, o.config.GitBin); err != nil {
 			return nil, err
 		}
-		if err := mkdirPrivate(filepath.Dir(workerReviewPath)); err != nil {
+		if err := mkdirAllFromRoot(worktreePath, ".deepreview"); err != nil {
 			return nil, err
 		}
 		reviewPaths = append(reviewPaths, reviewPath)
@@ -1778,10 +1778,19 @@ func prepareReviewWorkerRetry(repoPath, worktreePath, gitBin, baselineRef, revie
 		if trimmed == "" {
 			continue
 		}
-		if err := os.Remove(trimmed); err != nil && !os.IsNotExist(err) {
+		rel, err := filepath.Rel(worktreePath, trimmed)
+		if err != nil {
 			return err
 		}
-		if err := mkdirPrivate(filepath.Dir(trimmed)); err != nil {
+		if _, err := artifactParts(rel); err != nil {
+			return err
+		}
+		if dir := filepath.Dir(rel); dir != "." {
+			if err := mkdirAllFromRoot(worktreePath, dir); err != nil {
+				return err
+			}
+		}
+		if err := removePathFromRoot(worktreePath, rel); err != nil {
 			return err
 		}
 	}
@@ -1823,7 +1832,7 @@ func (o *Orchestrator) runExecuteStage(
 	roundTriageJSONWorktreePath := filepath.Join(executeArtifactsDir, "round-triage.json")
 	roundPlanWorktreePath := filepath.Join(executeArtifactsDir, "round-plan.md")
 	roundVerificationWorktreePath := filepath.Join(executeArtifactsDir, "round-verification.md")
-	if err := mkdirPrivate(executeArtifactsDir); err != nil {
+	if err := mkdirAllFromRoot(executeWorktree, filepath.Join(".deepreview", "artifacts")); err != nil {
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
@@ -1835,19 +1844,21 @@ func (o *Orchestrator) runExecuteStage(
 	}
 
 	reviewInputsDir := filepath.Join(executeArtifactsDir, "review-inputs")
-	if err := mkdirPrivate(reviewInputsDir); err != nil {
+	if err := mkdirAllFromRoot(executeWorktree, filepath.Join(".deepreview", "artifacts", "review-inputs")); err != nil {
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
 	localReviewReports := make([]string, 0, len(reviewReports))
 	for idx, src := range reviewReports {
-		dst := filepath.Join(reviewInputsDir, fmt.Sprintf("review-%02d.md", idx+1))
+		name := fmt.Sprintf("review-%02d.md", idx+1)
+		dstRel := filepath.Join(".deepreview", "artifacts", "review-inputs", name)
+		dst := filepath.Join(reviewInputsDir, name)
 		content, err := readArtifactFile(src)
 		if err != nil {
 			o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 			return RoundStatus{}, "", err
 		}
-		if err := writePrivateFile(dst, content); err != nil {
+		if err := writeFileAtomicFromRoot(executeWorktree, dstRel, content, privateFileMode); err != nil {
 			o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 			return RoundStatus{}, "", err
 		}
@@ -1978,7 +1989,7 @@ func (o *Orchestrator) runExecuteStage(
 		return RoundStatus{}, "", err
 	}
 	// Internal deepreview prompt artifacts must never end up in candidate commits.
-	if err := os.RemoveAll(filepath.Join(executeWorktree, ".deepreview")); err != nil {
+	if err := removePathFromRoot(executeWorktree, ".deepreview"); err != nil {
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
@@ -3062,7 +3073,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	}
 
 	deliveryArtifactsDir := filepath.Join(deliveryWorktree, ".deepreview", "artifacts")
-	if err := mkdirPrivate(deliveryArtifactsDir); err != nil {
+	if err := mkdirAllFromRoot(deliveryWorktree, filepath.Join(".deepreview", "artifacts")); err != nil {
 		return DeliveryResult{}, err
 	}
 	resultWorktreePath := filepath.Join(deliveryArtifactsDir, "delivery-result.json")
@@ -3131,7 +3142,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 		)
 	}
 
-	if err := os.RemoveAll(filepath.Join(deliveryWorktree, ".deepreview")); err != nil {
+	if err := removePathFromRoot(deliveryWorktree, ".deepreview"); err != nil {
 		return DeliveryResult{}, err
 	}
 	if err := CleanupUntrackedOperationalArtifacts(deliveryWorktree, o.config.GitBin); err != nil {

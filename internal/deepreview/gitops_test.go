@@ -938,3 +938,140 @@ func TestListChangedFilesKeepsExactRenamePaths(t *testing.T) {
 		t.Fatalf("paths = %#v", files)
 	}
 }
+
+func TestCleanupUntrackedOperationalArtifactsDoesNotTraverseSymlinkedTmp(t *testing.T) {
+	for _, tracked := range []bool{false, true} {
+		name := "untracked"
+		if tracked {
+			name = "tracked"
+		}
+		t.Run(name, func(t *testing.T) {
+			td := t.TempDir()
+			repo := filepath.Join(td, "repo")
+			outside := filepath.Join(td, "outside")
+			initCommittedRepo(t, repo)
+
+			outsideDeepreview := filepath.Join(outside, "deepreview")
+			outsideCache := filepath.Join(outside, "go-build-cache")
+			for _, dir := range []string{outsideDeepreview, outsideCache} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("keep\n"), 0o444); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(outsideDeepreview, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(outsideDeepreview, 0o755)
+				_ = os.Chmod(filepath.Join(outsideDeepreview, "keep.txt"), 0o644)
+				_ = os.Chmod(filepath.Join(outsideCache, "keep.txt"), 0o644)
+			})
+
+			tmpLink := filepath.Join(repo, ".tmp")
+			if err := os.Symlink(outside, tmpLink); err != nil {
+				t.Fatal(err)
+			}
+			if tracked {
+				runGitCommand(t, td, "-C", repo, "add", ".tmp")
+				runGitCommand(t, td, "-C", repo, "commit", "-m", "track .tmp symlink")
+			}
+
+			if err := CleanupUntrackedOperationalArtifacts(repo, "git"); err != nil {
+				t.Fatalf("CleanupUntrackedOperationalArtifacts failed: %v", err)
+			}
+			for _, dir := range []string{outsideDeepreview, outsideCache} {
+				if _, err := os.Stat(filepath.Join(dir, "keep.txt")); err != nil {
+					t.Fatalf("outside file in %s was damaged: %v", dir, err)
+				}
+			}
+			assertPerm(t, outsideDeepreview, 0o555)
+			_, lstatErr := os.Lstat(tmpLink)
+			if tracked && lstatErr != nil {
+				t.Fatalf("tracked .tmp symlink should remain, err=%v", lstatErr)
+			}
+			if !tracked && !os.IsNotExist(lstatErr) {
+				t.Fatalf("untracked .tmp symlink should be removed, err=%v", lstatErr)
+			}
+		})
+	}
+}
+
+func TestCloneFreshHandlesSymlinksReadOnlyStaleDirAndPrivateParent(t *testing.T) {
+	oldMask := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(oldMask) })
+
+	td := t.TempDir()
+	remote := filepath.Join(td, "remote.git")
+	seed := filepath.Join(td, "seed")
+	runGitCommand(t, td, "init", "--bare", remote)
+	runGitCommand(t, td, "clone", remote, seed)
+	runGitCommand(t, td, "-C", seed, "config", "user.email", testPlaceholderEmail("test"))
+	runGitCommand(t, td, "-C", seed, "config", "user.name", "Test User")
+	runGitCommand(t, td, "-C", seed, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommand(t, td, "-C", seed, "add", "README.md")
+	runGitCommand(t, td, "-C", seed, "commit", "-m", "seed")
+	runGitCommand(t, td, "-C", seed, "push", "-u", "origin", "main")
+
+	// 1. Live symlink target must not be modified or deleted; parent gets 0700.
+	outside := filepath.Join(td, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideKeep := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(outsideKeep, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(td, "nested-parent")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managed := filepath.Join(parent, "managed")
+	if err := os.Symlink(outside, managed); err != nil {
+		t.Fatal(err)
+	}
+	if err := CloneFresh(managed, remote, "git"); err != nil {
+		t.Fatalf("CloneFresh replacing live symlink failed: %v", err)
+	}
+	assertPerm(t, parent, privateDirMode)
+	assertPerm(t, managed, privateDirMode)
+	if _, err := os.Stat(outsideKeep); err != nil {
+		t.Fatalf("outside target of symlink was damaged: %v", err)
+	}
+
+	// 2. Dangling symlink must be replaced cleanly.
+	dangling := filepath.Join(td, "dangling-parent", "managed")
+	if err := os.MkdirAll(filepath.Dir(dangling), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(td, "does-not-exist"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := CloneFresh(dangling, remote, "git"); err != nil {
+		t.Fatalf("CloneFresh replacing dangling symlink failed: %v", err)
+	}
+	assertPerm(t, filepath.Dir(dangling), privateDirMode)
+	assertPerm(t, dangling, privateDirMode)
+
+	// 3. Stale directory with read-only subtree must be replaced cleanly.
+	stale := filepath.Join(td, "stale-readonly")
+	readonlySub := filepath.Join(stale, "locked")
+	if err := os.MkdirAll(readonlySub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(readonlySub, "ro.txt"), []byte("ro\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readonlySub, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := CloneFresh(stale, remote, "git"); err != nil {
+		t.Fatalf("CloneFresh replacing read-only stale dir failed: %v", err)
+	}
+	assertPerm(t, stale, privateDirMode)
+}

@@ -300,3 +300,67 @@ func TestReadRoundRecordRejectsSymlink(t *testing.T) {
 		t.Fatal("expected a symlinked round record to be rejected")
 	}
 }
+
+func TestCopyBoundedArtifactAndWriteFileAtomicEnforcePrivateMode(t *testing.T) {
+	oldMask := syscall.Umask(0o000)
+	t.Cleanup(func() { syscall.Umask(oldMask) })
+
+	srcRoot := t.TempDir()
+	dstRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcRoot, "report.md"), []byte("safe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyBoundedArtifact(dstRoot, "report.md", srcRoot, "report.md"); err != nil {
+		t.Fatal(err)
+	}
+	assertPerm(t, filepath.Join(dstRoot, "report.md"), privateFileMode)
+
+	syscall.Umask(0o077)
+	if err := writeFileAtomicFromRoot(dstRoot, "exact.txt", []byte("ok\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	assertPerm(t, filepath.Join(dstRoot, "exact.txt"), 0o640)
+}
+
+func TestRemovePathFromRootDoesNotTraverseSymlinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	outsideSub := filepath.Join(outside, "deepreview")
+	if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(outsideSub, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outsideSub, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(outsideSub, 0o755)
+		_ = os.Chmod(keep, 0o644)
+	})
+
+	link := filepath.Join(root, ".tmp")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := removePathFromRoot(root, filepath.Join(".tmp", "deepreview")); err != nil {
+		t.Fatalf("removePathFromRoot through symlink parent failed: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("outside target was removed through symlink parent: %v", err)
+	}
+	assertPerm(t, outsideSub, 0o555)
+
+	if err := removePathFromRoot(root, ".tmp"); err != nil {
+		t.Fatalf("removePathFromRoot on symlink itself failed: %v", err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("expected symlink to be unlinked, err=%v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("outside target was removed when unlinking symlink: %v", err)
+	}
+	assertPerm(t, outsideSub, 0o555)
+}

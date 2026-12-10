@@ -111,15 +111,15 @@ func CloneFresh(repoPath, cloneSource, gitBin string) error {
 	if err := validatePublicationLocator(cloneSource); err != nil {
 		return err
 	}
-	if _, err := os.Stat(repoPath); err == nil {
-		if err := os.RemoveAll(repoPath); err != nil {
+	if _, err := os.Lstat(repoPath); err == nil {
+		if err := removeAllForceWritable(repoPath); err != nil {
 			return err
 		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(repoPath), 0o755); err != nil {
+	if err := mkdirPrivate(filepath.Dir(repoPath)); err != nil {
 		return err
 	}
 	if _, err := RunCommand(managedPreparationArgs(gitBin, "clone", "--", cloneSource, repoPath), "", "", true, 0); err != nil {
@@ -788,8 +788,7 @@ func CleanupUntrackedOperationalArtifacts(repoPath, gitBin string) error {
 		if tracked {
 			continue
 		}
-		targetPath := filepath.Join(repoPath, filepath.FromSlash(relPath))
-		if err := removeAllForceWritable(targetPath); err != nil && !os.IsNotExist(err) {
+		if err := removePathFromRoot(repoPath, filepath.FromSlash(relPath)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
@@ -797,6 +796,19 @@ func CleanupUntrackedOperationalArtifacts(repoPath, gitBin string) error {
 }
 
 func removeAllForceWritable(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
 	if err := makeTreeUserWritable(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

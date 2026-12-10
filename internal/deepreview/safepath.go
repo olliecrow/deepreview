@@ -184,6 +184,9 @@ func writeFileAtomicFromRoot(root, rel string, data []byte, mode os.FileMode) er
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
+	if err := tmp.Chmod(mode.Perm()); err != nil {
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -199,7 +202,7 @@ func copyBoundedArtifact(dstRoot, dstRel, srcRoot, srcRel string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicFromRoot(dstRoot, dstRel, body, 0o644)
+	return writeFileAtomicFromRoot(dstRoot, dstRel, body, privateFileMode)
 }
 
 // snapshotEntry is one directory or regular file kept across a retry.
@@ -381,4 +384,92 @@ func readArtifactFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	return readFileFromRoot(filepath.Dir(abs), filepath.Base(abs))
+}
+
+// removePathFromRoot removes rel inside root without following symlinks in any
+// parent component or inside the removed subtree. If any parent component is
+// missing, a symlink, or not a directory, it stops without traversing outside
+// root.
+func removePathFromRoot(root, rel string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	parts, err := artifactParts(rel)
+	if err != nil {
+		return err
+	}
+	rootFile, err := openArtifactRoot(absRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer rootFile.Close()
+	parent := rootFile
+	for _, part := range parts[:len(parts)-1] {
+		fd, err := unix.Openat(int(parent.Fd()), part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				return nil
+			}
+			return err
+		}
+		dir := os.NewFile(uintptr(fd), part)
+		defer dir.Close()
+		parent = dir
+	}
+	return removeSubtreeAt(int(parent.Fd()), parts[len(parts)-1])
+}
+
+func removeSubtreeAt(parentFd int, name string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(parentFd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if err := unix.Unlinkat(parentFd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		return nil
+	}
+	fd, err := unix.Openat(parentFd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.EACCES) {
+		if chmodErr := unix.Fchmodat(parentFd, name, uint32(st.Mode&0o777)|0o700, 0); chmodErr != nil {
+			return err
+		}
+		fd, err = unix.Openat(parentFd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	}
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	dir := os.NewFile(uintptr(fd), name)
+	if st.Mode&0o700 != 0o700 {
+		_ = unix.Fchmod(fd, uint32(st.Mode&0o777)|0o700)
+	}
+	names, readErr := dir.Readdirnames(-1)
+	if readErr != nil {
+		_ = dir.Close()
+		return readErr
+	}
+	for _, child := range names {
+		if err := removeSubtreeAt(fd, child); err != nil {
+			_ = dir.Close()
+			return err
+		}
+	}
+	if err := dir.Close(); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(parentFd, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	return nil
 }
