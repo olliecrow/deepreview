@@ -84,5 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           temp_file="$(mktemp)"
+          trap 'rm -f -- "${temp_file}"' EXIT
           printf '%s\n\n%s\n' "${PR_TITLE}" "${PR_BODY}" > "${temp_file}"
           bash scripts/security/check-sensitive-text.sh --context=pr-metadata "${temp_file}"
+          gitleaks stdin --no-banner --redact --config .gitleaks.toml < "${temp_file}"

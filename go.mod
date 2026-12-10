@@ -1,6 +1,6 @@
 module deepreview
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/charmbracelet/bubbletea v1.3.4

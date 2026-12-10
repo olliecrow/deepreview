@@ -3,7 +3,7 @@
 ## Supported Versions
 
 This repository is maintained on `main` only. Security fixes, when available, are published on `main`.
-GitHub vulnerability alerts and automated security fixes are enabled as the default low-maintenance dependency baseline.
+Dependency and toolchain advisories are checked in CI with weekly `govulncheck` and OSV scans; automated dependency-update bots are not used.
 
 ## Reporting a Vulnerability
 
