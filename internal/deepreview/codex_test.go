@@ -196,6 +196,49 @@ func TestReadSelectedMulticodexProfile(t *testing.T) {
 	}
 }
 
+func TestReadSelectedMulticodexProfileRejectsSymlinkAndLeadingDash(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "profile.json")
+	if err := os.WriteFile(outsideFile, []byte("{\"profile\":\"beta\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	link := filepath.Join(dir, "selected-profile.json")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSelectedMulticodexProfile(link); got != "" {
+		t.Fatalf("expected symlinked profile file to be rejected, got %q", got)
+	}
+
+	flagFile := filepath.Join(dir, "flag-profile.json")
+	if err := os.WriteFile(flagFile, []byte("{\"profile\":\"--evil\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSelectedMulticodexProfile(flagFile); got != "" {
+		t.Fatalf("expected leading-dash profile to be rejected, got %q", got)
+	}
+}
+
+func TestCodexRunnerRejectsLeadingDashThreadIDAndProfile(t *testing.T) {
+	runner, prefix := fakeCodexRunner(t, "#!/bin/sh\nexit 0\n")
+
+	if _, err := runner.RunPrompt(t.TempDir(), "hello", &CodexContext{ThreadID: "--evil"}, prefix); err == nil || !strings.Contains(err.Error(), "invalid codex thread id") {
+		t.Fatalf("expected leading-dash thread id rejection, got %v", err)
+	}
+	if _, err := runner.RunPrompt(t.TempDir(), "hello", &CodexContext{MulticodexProfile: "--evil"}, prefix); err == nil || !strings.Contains(err.Error(), "invalid multicodex profile") {
+		t.Fatalf("expected leading-dash multicodex profile rejection, got %v", err)
+	}
+	if _, err := runner.resolveLauncherForContext(&CodexContext{MulticodexProfile: "-p"}); err == nil || !strings.Contains(err.Error(), "invalid multicodex profile") {
+		t.Fatalf("expected resolveLauncherForContext to reject leading-dash profile, got %v", err)
+	}
+
+	parser := &codexEventParser{}
+	if err := parser.push([]byte("{\"type\":\"thread.started\",\"thread_id\":\"--evil\"}\n")); err == nil || !strings.Contains(err.Error(), "invalid codex thread id") {
+		t.Fatalf("expected parser to reject leading-dash thread id, got %v", err)
+	}
+}
+
 func TestCodexRunnerRunPromptCapturesSelectedMulticodexProfile(t *testing.T) {
 	fakeBin := t.TempDir()
 	logPath := filepath.Join(t.TempDir(), "codex.log")

@@ -510,6 +510,98 @@ func TestParseOwnerRepoRejectsSuffixOnlyNonGitHubRemotes(t *testing.T) {
 	}
 }
 
+func TestParseOwnerRepoEnforcesGitHubSchemePortAndUserinfoRules(t *testing.T) {
+	accepted := []string{
+		"https://github.com/example-org/example-repo.git",
+		"https://github.com:443/example-org/example-repo.git",
+		githubSSHCloneURL("example-org", "example-repo"),
+		"ssh://git" + "@" + "github.com:22/example-org/example-repo.git",
+	}
+	for _, input := range accepted {
+		owner, name, ok := parseOwnerRepo(input)
+		if !ok || owner != "example-org" || name != "example-repo" {
+			t.Fatalf("expected parseOwnerRepo to accept %q, got (%q, %q, %v)", input, owner, name, ok)
+		}
+	}
+
+	rejected := []string{
+		"http://github.com/example-org/example-repo.git",
+		"git://github.com/example-org/example-repo.git",
+		"https://user" + "@" + "github.com/example-org/example-repo.git",
+		"https://git:pass" + "@" + "github.com/example-org/example-repo.git",
+		"https://github.com:8443/example-org/example-repo.git",
+		"ssh://github.com/example-org/example-repo.git",
+		"ssh://other" + "@" + "github.com/example-org/example-repo.git",
+		"ssh://git:pass" + "@" + "github.com/example-org/example-repo.git",
+		"ssh://git" + "@" + "github.com:2222/example-org/example-repo.git",
+	}
+	for _, input := range rejected {
+		if owner, name, ok := parseOwnerRepo(input); ok {
+			t.Fatalf("expected parseOwnerRepo to reject %q, got %s/%s", input, owner, name)
+		}
+	}
+}
+
+func TestLocalCloneSourceRejectsFileURLHostAndUser(t *testing.T) {
+	td := t.TempDir()
+	for _, bad := range []string{
+		"file://localhost/tmp/repo.git",
+		"file://evil.example/tmp/repo.git",
+		"file://user@localhost/tmp/repo.git",
+		"file:///tmp/repo.git?query=1",
+		"file:///tmp/repo.git#frag",
+	} {
+		if got, ok := localCloneSource(bad, td); ok {
+			t.Fatalf("expected localCloneSource to reject %q, got %q", bad, got)
+		}
+	}
+
+	spaced := filepath.Join(td, "my repos", "origin.git")
+	if got, ok := localCloneSource("file://"+spaced, td); !ok || got != spaced {
+		t.Fatalf("expected localCloneSource to accept file:// path with spaces, got (%q, %v)", got, ok)
+	}
+}
+
+func TestReadGitRemoteURLSupportsLocalPathWithSpaces(t *testing.T) {
+	td := t.TempDir()
+	remote := filepath.Join(td, "my remote dir", "origin.git")
+	repo := filepath.Join(td, "work repo")
+	if err := os.MkdirAll(filepath.Dir(remote), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, td, "init", "--bare", remote)
+	runGitTest(t, td, "clone", remote, repo)
+
+	gotFetch, err := readGitRemoteURL(repo, "git", false)
+	if err != nil {
+		t.Fatalf("readGitRemoteURL(fetch) failed: %v", err)
+	}
+	if gotFetch != remote {
+		t.Fatalf("fetch URL = %q, want %q", gotFetch, remote)
+	}
+	gotPush, err := readGitRemoteURL(repo, "git", true)
+	if err != nil {
+		t.Fatalf("readGitRemoteURL(push) failed: %v", err)
+	}
+	if gotPush != remote {
+		t.Fatalf("push URL = %q, want %q", gotPush, remote)
+	}
+	if err := validatePublicationLocator(gotFetch); err != nil {
+		t.Fatalf("validatePublicationLocator failed for spaced path: %v", err)
+	}
+	if err := publicationEndpointsMatch(gotFetch, gotPush); err != nil {
+		t.Fatalf("publicationEndpointsMatch failed for spaced path: %v", err)
+	}
+
+	managed := filepath.Join(td, "managed clone")
+	if err := CloneFresh(managed, remote, "git"); err != nil {
+		t.Fatalf("CloneFresh failed for spaced path: %v", err)
+	}
+	if err := CloneFresh(filepath.Join(td, "bad"), "http://github.com/example-org/example-repo.git", "git"); err == nil {
+		t.Fatal("expected CloneFresh to reject disallowed clone source")
+	}
+}
+
 func TestPublicationEndpointAcceptsEquivalentGitHubTransports(t *testing.T) {
 	recorded := "https://github.com/example-org/example-repo.git"
 	for _, effective := range []string{

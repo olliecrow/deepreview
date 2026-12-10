@@ -281,15 +281,15 @@ func filesystemRepoDisplayName(cloneSource string) string {
 
 func localCloneSource(remote, repoPath string) (string, bool) {
 	trimmed := strings.TrimSpace(remote)
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
 		return "", false
 	}
-	if strings.HasPrefix(trimmed, "file://") {
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
 		parsed, err := url.Parse(trimmed)
-		if err != nil || parsed.Scheme != "file" || strings.TrimSpace(parsed.Path) == "" {
+		if err != nil || !strings.EqualFold(parsed.Scheme, "file") || parsed.User != nil || parsed.Host != "" || parsed.RawQuery != "" || parsed.Fragment != "" || strings.TrimSpace(parsed.Path) == "" {
 			return "", false
 		}
-		if abs, err := filepath.Abs(filepath.Clean(parsed.Path)); err == nil {
+		if abs, err := filepath.Abs(filepath.Clean(parsed.Path)); err == nil && abs != "" && abs != string(filepath.Separator) {
 			return abs, true
 		}
 		return "", false
@@ -376,14 +376,31 @@ func parseOwnerRepo(text string) (string, string, bool) {
 }
 
 func parseGitHubOwnerRepoURL(text string) (string, string, bool) {
-	if !strings.Contains(text, "://") {
+	if !strings.Contains(text, "://") || strings.ContainsAny(text, " \t\r\n\x00") {
 		return "", "", false
 	}
 	parsed, err := url.Parse(text)
 	if err != nil {
 		return "", "", false
 	}
-	if parsed.Hostname() != "github.com" || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if !strings.EqualFold(parsed.Hostname(), "github.com") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", "", false
+	}
+	if passwordSet(parsed.User) {
+		return "", "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	port := parsed.Port()
+	switch scheme {
+	case "https":
+		if parsed.User != nil || (port != "" && port != "443") {
+			return "", "", false
+		}
+	case "ssh":
+		if parsed.User == nil || parsed.User.Username() != "git" || (port != "" && port != "22") {
+			return "", "", false
+		}
+	default:
 		return "", "", false
 	}
 	return parseGitHubOwnerRepoPath(parsed.Path)
@@ -432,12 +449,19 @@ func readGitRemoteURL(repoPath, gitBin string, push bool) (string, error) {
 	if push {
 		args = append(args, "--push")
 	}
-	args = append(args, "origin")
+	args = append(args, "--", "origin")
 	completed, err := RunCommand(args, "", "", true, 0)
 	if err != nil {
 		return "", NewDeepReviewError("publication remote URL is unavailable")
 	}
-	urls := strings.Fields(completed.Stdout)
+	var urls []string
+	for _, line := range strings.Split(completed.Stdout, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		urls = append(urls, line)
+	}
 	if len(urls) != 1 {
 		return "", NewDeepReviewError("publication remote must have exactly one URL; found %d", len(urls))
 	}
@@ -478,7 +502,7 @@ func publicationEndpointsMatch(recorded, effective string) error {
 
 func classifyPublicationLocator(raw string) (kind, owner, name, path string, err error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, " \t\r\n") {
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "\r\n\x00") {
 		return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
 	}
 	if m := githubSCPLikeRemoteRe.FindStringSubmatch(trimmed); m != nil {
@@ -489,49 +513,18 @@ func classifyPublicationLocator(raw string) (kind, owner, name, path string, err
 		return "github", owner, name, "", nil
 	}
 	if strings.Contains(trimmed, "://") {
-		parsed, parseErr := url.Parse(trimmed)
-		if parseErr != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil && passwordSet(parsed.User) {
-			return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-		}
-		switch strings.ToLower(parsed.Scheme) {
-		case "https", "ssh":
-			scheme := strings.ToLower(parsed.Scheme)
-			if !strings.EqualFold(parsed.Hostname(), "github.com") {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
-			port := parsed.Port()
-			if scheme == "https" && port != "" && port != "443" {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
-			if scheme == "ssh" && port != "" && port != "22" {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
-			if parsed.User != nil {
-				username := parsed.User.Username()
-				if scheme == "https" || (username != "" && username != "git") {
-					return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-				}
-			}
-			if scheme == "ssh" && (parsed.User == nil || parsed.User.Username() != "git") {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
-			owner, name, ok := parseGitHubOwnerRepoPath(parsed.Path)
-			if !ok {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
+		if owner, name, ok := parseGitHubOwnerRepoURL(trimmed); ok {
 			return "github", owner, name, "", nil
-		case "file":
-			if parsed.User != nil || parsed.Host != "" {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
-			abs, absErr := filepath.Abs(filepath.Clean(parsed.Path))
-			if absErr != nil || abs == "" || abs == string(filepath.Separator) {
-				return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
-			}
-			return "path", "", "", abs, nil
-		default:
+		}
+		parsed, parseErr := url.Parse(trimmed)
+		if parseErr != nil || !strings.EqualFold(parsed.Scheme, "file") || parsed.User != nil || parsed.Host != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
 		}
+		abs, absErr := filepath.Abs(filepath.Clean(parsed.Path))
+		if absErr != nil || abs == "" || abs == string(filepath.Separator) {
+			return "", "", "", "", NewDeepReviewError("publication URL is not an allowed GitHub or local filesystem endpoint")
+		}
+		return "path", "", "", abs, nil
 	}
 	if filepath.IsAbs(trimmed) {
 		abs, absErr := filepath.Abs(filepath.Clean(trimmed))
@@ -582,7 +575,16 @@ func (o *Orchestrator) confirmPreparedPublication() error {
 }
 
 func tryReadRemoteURL(gitBin, repoPath string) (string, error) {
-	completed, err := RunCommand([]string{gitBin, "-C", repoPath, "config", "--get", "remote.origin.url"}, "", "", false, 0)
+	completed, err := RunCommandContextWithEnvAndCallbacks(
+		currentRunCommandContext(),
+		[]string{gitBin, "-C", repoPath, "--no-optional-locks", "config", "--get", "--", "remote.origin.url"},
+		"",
+		inspectionEnv(),
+		"",
+		false,
+		defaultCommandTimeout,
+		nil,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -697,6 +699,10 @@ func (o *Orchestrator) Run() (retErr error) {
 
 	prepareStage := "prepare"
 	o.reporter.StageStarted(prepareStage, nil, "syncing branch-scoped managed repository copy")
+	if err := validatePublicationLocator(o.repoIdentity.CloneSource); err != nil {
+		o.reporter.StageFinished(prepareStage, nil, false, progressMessage(err))
+		return err
+	}
 	if err := CloneFresh(o.managedRepoPath, o.repoIdentity.CloneSource, o.config.GitBin); err != nil {
 		o.reporter.StageFinished(prepareStage, nil, false, progressMessage(err))
 		return err
@@ -2172,7 +2178,7 @@ func managedOperationalArtifactRoot(path string) (string, bool) {
 }
 
 func (o *Orchestrator) commitsBetween(baseRef, headRef string) ([]string, error) {
-	out, err := Git(o.managedRepoPath, o.config.GitBin, true, "rev-list", "--reverse", baseRef+".."+headRef)
+	out, err := Git(o.managedRepoPath, o.config.GitBin, true, "rev-list", "--reverse", "--end-of-options", baseRef+".."+headRef, "--")
 	if err != nil {
 		return nil, err
 	}
@@ -2581,7 +2587,9 @@ func (o *Orchestrator) deliveryCommitIdentityScanBetween(baseRef, headRef string
 		// Lowercase placeholders are the raw identities stored in the
 		// commits. The uppercase forms apply .mailmap, which can hide them.
 		"--format=%an%n%ae%n%cn%n%ce",
+		"--end-of-options",
 		baseRef+".."+headRef,
+		"--",
 	)
 	if err != nil {
 		return err
@@ -2681,7 +2689,9 @@ func (o *Orchestrator) deliveryCommitMessageScanBetween(baseRef, headRef string)
 		true,
 		"log",
 		"--format=%s%n%b%x00",
+		"--end-of-options",
 		baseRef+".."+headRef,
+		"--",
 	)
 	if err != nil {
 		return err
@@ -2975,9 +2985,11 @@ func (o *Orchestrator) readPullRequestMergeState(prURL string, timeout time.Dura
 	completed, err := RunCommand(
 		[]string{
 			o.config.GhBin,
-			"pr", "view", prURL,
+			"pr", "view",
 			"--repo", o.repoIdentity.Slug(),
 			"--json", "url,state,isDraft,mergeable,mergeStateStatus",
+			"--",
+			prURL,
 		},
 		o.managedRepoPath,
 		"",

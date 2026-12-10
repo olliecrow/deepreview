@@ -200,3 +200,40 @@ func TestInspectionReadinessResolvesRelativeOriginPath(t *testing.T) {
 		t.Fatalf("expected a relative origin path to resolve from the checkout: %v", err)
 	}
 }
+
+func TestRemoteRefSHABypassesInsteadOfRewriteAndValidatesLocator(t *testing.T) {
+	repo := createSyncedFilesystemRepo(t, "feature/test")
+	remote := strings.TrimSpace(runGitCommand(t, repo, "config", "--get", "--", "remote.origin.url"))
+	wantSHA := strings.TrimSpace(runGitCommand(t, repo, "rev-parse", "HEAD"))
+
+	// Configure an untrusted insteadOf rewrite in repository config. Pre-trust
+	// readiness checks must read raw remote.origin.url and ignore it.
+	runGitCommand(t, repo, "config", "url.https://invalid.example/.insteadOf", remote)
+
+	gotSHA, err := remoteRefSHA("git", repo, "origin/feature/test")
+	if err != nil {
+		t.Fatalf("remoteRefSHA failed under untrusted insteadOf rewrite: %v", err)
+	}
+	if gotSHA != wantSHA {
+		t.Fatalf("remoteRefSHA = %s, want %s", gotSHA, wantSHA)
+	}
+
+	// An invalid raw locator must be rejected before invoking ls-remote.
+	runGitCommand(t, repo, "config", "remote.origin.url", "http://github.com/example-org/example-repo.git")
+	if _, err := remoteRefSHA("git", repo, "origin/feature/test"); err == nil {
+		t.Fatal("expected invalid raw remote URL to be rejected")
+	}
+}
+
+func TestInspectRemoteRejectsDisallowedLocators(t *testing.T) {
+	for _, locator := range []string{
+		"http://github.com/example-org/example-repo.git",
+		"https://github.com:8443/example-org/example-repo.git",
+		"file://evil.example/tmp/repo.git",
+		"ext::sh -c true",
+	} {
+		if _, err := inspectRemote("git", locator, "refs/heads/main", time.Second); err == nil {
+			t.Fatalf("expected inspectRemote to reject %q", locator)
+		}
+	}
+}

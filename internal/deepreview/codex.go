@@ -91,19 +91,25 @@ func (c *CodexRunner) resolveLauncher() (codexLauncher, error) {
 }
 
 func (c *CodexRunner) resolveLauncherForContext(ctx *CodexContext) (codexLauncher, error) {
-	if ctx != nil && strings.TrimSpace(ctx.MulticodexProfile) != "" {
-		multicodexPath, err := exec.LookPath("multicodex")
-		if err != nil {
-			return codexLauncher{}, NewDeepReviewError(
-				"resume requires multicodex profile %q but multicodex is not available on PATH",
-				ctx.MulticodexProfile,
-			)
+	if ctx != nil {
+		profile := strings.TrimSpace(ctx.MulticodexProfile)
+		if strings.HasPrefix(profile, "-") {
+			return codexLauncher{}, NewDeepReviewError("invalid multicodex profile: %q", ctx.MulticodexProfile)
 		}
-		return codexLauncher{
-			Command: multicodexPath,
-			Args:    []string{"run", ctx.MulticodexProfile, "--", "codex"},
-			Display: "multicodex",
-		}, nil
+		if profile != "" {
+			multicodexPath, err := exec.LookPath("multicodex")
+			if err != nil {
+				return codexLauncher{}, NewDeepReviewError(
+					"resume requires multicodex profile %q but multicodex is not available on PATH",
+					profile,
+				)
+			}
+			return codexLauncher{
+				Command: multicodexPath,
+				Args:    []string{"run", profile, "--", "codex"},
+				Display: "multicodex",
+			}, nil
+		}
 	}
 	return c.resolveLauncher()
 }
@@ -124,6 +130,14 @@ func (c *CodexRunner) RunPrompt(cwd, prompt string, ctx *CodexContext, logPrefix
 func (c *CodexRunner) RunPromptWithHooks(cwd, prompt string, ctx *CodexContext, logPrefixPath string, hooks *CodexRunHooks) (CodexRunResult, error) {
 	if strings.TrimSpace(c.CodexBin) == "" {
 		return CodexRunResult{}, NewDeepReviewError("codex binary must be configured")
+	}
+	if ctx != nil {
+		if strings.HasPrefix(strings.TrimSpace(ctx.ThreadID), "-") {
+			return CodexRunResult{}, NewDeepReviewError("invalid codex thread id: %q", ctx.ThreadID)
+		}
+		if strings.HasPrefix(strings.TrimSpace(ctx.MulticodexProfile), "-") {
+			return CodexRunResult{}, NewDeepReviewError("invalid multicodex profile: %q", ctx.MulticodexProfile)
+		}
 	}
 	parentCtx := context.Background()
 	if hooks != nil && hooks.Context != nil {
@@ -339,14 +353,18 @@ func (p *codexEventParser) consumeLine(line []byte) error {
 	eventType, _ := event["type"].(string)
 	if eventType == "thread.started" {
 		if tid, ok := event["thread_id"].(string); ok && tid != "" {
-			p.threadID = tid
+			trimmedTID := strings.TrimSpace(tid)
+			if strings.HasPrefix(trimmedTID, "-") {
+				return NewDeepReviewError("invalid codex thread id: %q", tid)
+			}
+			p.threadID = trimmedTID
 		}
 	}
 	return nil
 }
 
 func readSelectedMulticodexProfile(path string) string {
-	payload, err := os.ReadFile(path)
+	payload, err := readArtifactFile(path)
 	if err != nil {
 		return ""
 	}
@@ -356,5 +374,9 @@ func readSelectedMulticodexProfile(path string) string {
 	if err := json.Unmarshal(payload, &metadata); err != nil {
 		return ""
 	}
-	return strings.TrimSpace(metadata.Profile)
+	profile := strings.TrimSpace(metadata.Profile)
+	if strings.HasPrefix(profile, "-") {
+		return ""
+	}
+	return profile
 }

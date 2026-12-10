@@ -58,7 +58,7 @@ func ConfigureManagedGitIdentity(repoPath, gitBin string, identity CommitIdentit
 		{key: "user.email", value: strings.TrimSpace(identity.Email)},
 		{key: "commit.gpgsign", value: "false"},
 	} {
-		if _, err := RunCommand([]string{gitBin, "-C", repoPath, "config", pair.key, pair.value}, "", "", true, 0); err != nil {
+		if _, err := RunCommand([]string{gitBin, "-C", repoPath, "config", "--", pair.key, pair.value}, "", "", true, 0); err != nil {
 			return err
 		}
 	}
@@ -95,10 +95,19 @@ func gitConfigGetWithArgs(gitBin string, extraArgs []string, repoPath, key strin
 	if strings.TrimSpace(repoPath) != "" {
 		command = append(command, "-C", repoPath)
 	}
-	command = append(command, "config")
+	command = append(command, "--no-optional-locks", "config")
 	command = append(command, extraArgs...)
-	command = append(command, "--get", key)
-	completed, err := RunCommand(command, "", "", false, 0)
+	command = append(command, "--get", "--", key)
+	completed, err := RunCommandContextWithEnvAndCallbacks(
+		currentRunCommandContext(),
+		command,
+		"",
+		inspectionEnv(),
+		"",
+		false,
+		defaultCommandTimeout,
+		nil,
+	)
 	if err != nil {
 		return "", err
 	}
@@ -112,6 +121,15 @@ func isLocalGitRepo(gitBin, path string) bool {
 	if !isLocalDirectory(path) {
 		return false
 	}
-	completed, err := RunCommand([]string{gitBin, "-C", path, "rev-parse", "--git-dir"}, "", "", false, 0)
+	completed, err := RunCommandContextWithEnvAndCallbacks(
+		currentRunCommandContext(),
+		[]string{gitBin, "-C", path, "--no-optional-locks", "rev-parse", "--git-dir"},
+		"",
+		inspectionEnv(),
+		"",
+		false,
+		defaultCommandTimeout,
+		nil,
+	)
 	return err == nil && completed.ReturnCode == 0 && strings.TrimSpace(completed.Stdout) != ""
 }

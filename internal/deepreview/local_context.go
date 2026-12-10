@@ -246,13 +246,16 @@ func remoteRefSHA(gitBin, repoPath, upstreamRef string) (string, error) {
 		return "", NewDeepReviewError("unable to query upstream ref `%s`: unsupported upstream format", upstreamRef)
 	}
 
-	remoteURL, err := inspectGitOutput(gitBin, repoPath, "remote", "get-url", "--", parts[0])
+	remoteURL, err := inspectGitOutput(gitBin, repoPath, "config", "--get", "--", "remote."+parts[0]+".url")
 	if err != nil {
 		return "", NewDeepReviewError("unable to query upstream ref `%s` before readiness check: %s", upstreamRef, err.Error())
 	}
 	// ls-remote runs outside the checkout, so resolve a relative path here.
 	if localPath, ok := localCloneSource(remoteURL, repoPath); ok {
 		remoteURL = localPath
+	}
+	if err := validatePublicationLocator(remoteURL); err != nil {
+		return "", NewDeepReviewError("unable to query upstream ref `%s` before readiness check: %s", upstreamRef, err.Error())
 	}
 	sha, err := inspectRemoteRef(gitBin, remoteURL, "refs/heads/"+parts[1], branchReadinessRemoteTimeout)
 	if err != nil {

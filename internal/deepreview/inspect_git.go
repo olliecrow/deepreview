@@ -103,12 +103,15 @@ func inspectGitOutput(gitBin, repoPath string, args ...string) (string, error) {
 	return strings.TrimSpace(completed.Stdout), nil
 }
 
-// inspectRemote runs `git ls-remote --exit-code <locator> <ref>` from an
+// inspectRemote runs `git ls-remote --exit-code -- <locator> <ref>` from an
 // empty directory, so no repository config (sshCommand, uploadpack, insteadOf,
 // credential helpers, protocol policy) applies.
 func inspectRemote(gitBin, locator, ref string, timeout time.Duration) (CompletedProcess, error) {
 	if strings.HasPrefix(strings.TrimSpace(locator), "-") {
 		return CompletedProcess{}, NewDeepReviewError("refusing option-shaped remote locator")
+	}
+	if err := validatePublicationLocator(locator); err != nil {
+		return CompletedProcess{}, err
 	}
 	neutral, err := os.MkdirTemp("", "deepreview-inspect-")
 	if err != nil {
@@ -116,7 +119,7 @@ func inspectRemote(gitBin, locator, ref string, timeout time.Duration) (Complete
 	}
 	defer os.RemoveAll(neutral)
 	env := inspectionEnv("GIT_CEILING_DIRECTORIES=" + filepath.Dir(neutral))
-	command := []string{gitBin, "ls-remote", "--exit-code", locator, ref}
+	command := []string{gitBin, "ls-remote", "--exit-code", "--", locator, ref}
 	return RunCommandContextWithEnvAndCallbacks(currentRunCommandContext(), command, neutral, env, "", false, timeout, nil)
 }
 

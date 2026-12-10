@@ -640,7 +640,18 @@ func TestValidateLocalBranchReadyForRemoteReviewRejectsInvalidCallerCWDOverride(
 func TestRemoteRefSHATimesOut(t *testing.T) {
 	td := t.TempDir()
 	gitPath := filepath.Join(td, "slow-git.sh")
-	script := "#!/bin/sh\nsleep 1\n"
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --get-regexp) exit 1 ;;
+    --get)
+      echo "https://github.com/example-org/example-repo.git"
+      exit 0
+      ;;
+  esac
+done
+sleep 1
+`
 	if err := os.WriteFile(gitPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

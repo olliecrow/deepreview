@@ -108,6 +108,9 @@ func managedPreparationArgs(gitBin string, args ...string) []string {
 }
 
 func CloneFresh(repoPath, cloneSource, gitBin string) error {
+	if err := validatePublicationLocator(cloneSource); err != nil {
+		return err
+	}
 	if _, err := os.Stat(repoPath); err == nil {
 		if err := os.RemoveAll(repoPath); err != nil {
 			return err
@@ -119,7 +122,7 @@ func CloneFresh(repoPath, cloneSource, gitBin string) error {
 	if err := os.MkdirAll(filepath.Dir(repoPath), 0o755); err != nil {
 		return err
 	}
-	if _, err := RunCommand(managedPreparationArgs(gitBin, "clone", cloneSource, repoPath), "", "", true, 0); err != nil {
+	if _, err := RunCommand(managedPreparationArgs(gitBin, "clone", "--", cloneSource, repoPath), "", "", true, 0); err != nil {
 		return err
 	}
 
@@ -172,7 +175,7 @@ func RequireRemoteBranch(repoPath, gitBin, branch string) (string, error) {
 }
 
 func CreateBranchAtRef(repoPath, gitBin, branch, ref string) error {
-	_, err := RunCommand([]string{gitBin, "-C", repoPath, "branch", branch, ref}, "", "", true, 0)
+	_, err := RunCommand([]string{gitBin, "-C", repoPath, "branch", "--", branch, ref}, "", "", true, 0)
 	return err
 }
 
@@ -207,7 +210,7 @@ func RefContainsCommit(repoPath, gitBin, ancestorRef, descendantRef string) (boo
 	if parsed, err := RevParse(repoPath, gitBin, ancestorRef); err == nil {
 		ancestorSHA = parsed
 	}
-	mergeBase, err := Git(repoPath, gitBin, true, "merge-base", ancestorSHA, descendantRef)
+	mergeBase, err := Git(repoPath, gitBin, true, "merge-base", "--", ancestorSHA, descendantRef)
 	if err != nil {
 		return false, err
 	}
@@ -262,7 +265,7 @@ func AddDetachedWorktree(repoPath, gitBin, worktreePath, ref string) error {
 	if err := ensureWorktreeParent(filepath.Dir(worktreePath)); err != nil {
 		return err
 	}
-	_, err := RunCommand(managedPreparationArgs(gitBin, "-C", repoPath, "worktree", "add", "--detach", worktreePath, ref), "", "", true, 0)
+	_, err := RunCommand(managedPreparationArgs(gitBin, "-C", repoPath, "worktree", "add", "--detach", "--", worktreePath, ref), "", "", true, 0)
 	if err != nil {
 		return errors.Join(err, removeFailedWorktreeAdd(repoPath, gitBin, worktreePath))
 	}
@@ -346,7 +349,7 @@ func removeLinkedWorktree(ctx context.Context, repoPath, gitDir, gitBin, worktre
 		} else if err := assertOwnedLinkedWorktree(repoPath, worktreePath); err != nil {
 			return err
 		} else {
-			removeErr := runBoundedGit(ctx, managedPreparationArgs(gitBin, "--git-dir", gitDir, "worktree", "remove", "--force", worktreePath)...)
+			removeErr := runBoundedGit(ctx, managedPreparationArgs(gitBin, "--git-dir", gitDir, "worktree", "remove", "--force", "--", worktreePath)...)
 			if removeErr != nil {
 				lastErr = removeErr
 			}
@@ -900,7 +903,9 @@ func ListChangedFiles(repoPath, gitBin, baseRef, headRef string) ([]string, erro
 		gitBin,
 		"-z",
 		"--name-status",
+		"--end-of-options",
 		baseRef+".."+headRef,
+		"--",
 	)
 	if err != nil {
 		return nil, err
@@ -949,6 +954,7 @@ func ChangedFileStatusBetweenRefs(repoPath, gitBin, baseRef, headRef, relPath st
 		repoPath,
 		gitBin,
 		"--name-status",
+		"--end-of-options",
 		baseRef+".."+headRef,
 		"--",
 		relPath,
@@ -988,6 +994,7 @@ func AddedLinesBetweenRefs(repoPath, gitBin, baseRef, headRef, relPath string) (
 		repoPath,
 		gitBin,
 		"--unified=0",
+		"--end-of-options",
 		baseRef+".."+headRef,
 		"--",
 		relPath,
@@ -1060,7 +1067,7 @@ func requireRemoteBranchSHA(repoPath, gitBin, branch, want string) error {
 
 func remoteBranchSHA(repoPath, gitBin, branch string) (string, error) {
 	ref := "refs/heads/" + branch
-	completed, err := RunCommand([]string{gitBin, "-C", repoPath, "ls-remote", "--exit-code", "origin", ref}, "", "", true, 0)
+	completed, err := RunCommand([]string{gitBin, "-C", repoPath, "ls-remote", "--exit-code", "--", "origin", ref}, "", "", true, 0)
 	if err != nil {
 		return "", NewDeepReviewError("publication could not confirm remote ref %s", ref)
 	}
