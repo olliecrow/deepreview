@@ -463,8 +463,11 @@ func TestEndToEndYoloWithFakeCodex(t *testing.T) {
 	if !strings.Contains(output, "deepreview completed:") {
 		t.Fatalf("expected completion summary output, got: %s", output)
 	}
-	if !strings.Contains(output, "changes pushed:") {
-		t.Fatalf("expected yolo pushed link output, got: %s", output)
+	if !strings.Contains(output, "delivery completed in YOLO mode.") {
+		t.Fatalf("expected yolo completion output without fabricated GitHub URL, got: %s", output)
+	}
+	if strings.Contains(output, "https://github.com/filesystem/") {
+		t.Fatalf("yolo delivery must not fabricate GitHub URL for filesystem remote, got: %s", output)
 	}
 
 	runCmd(t, td, nil, "git", "-C", userClone, "fetch", "origin")

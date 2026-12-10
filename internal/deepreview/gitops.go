@@ -747,6 +747,10 @@ func removeTreeContext(ctx context.Context, root string) error {
 }
 
 func EnsureWorktreeOperationalExcludes(repoPath, gitBin string) error {
+	return ensureWorktreeOperationalExcludesForRef(repoPath, gitBin, "")
+}
+
+func ensureWorktreeOperationalExcludesForRef(repoPath, gitBin, ref string) error {
 	excludePath, err := Git(repoPath, gitBin, true, "rev-parse", "--git-path", "info/exclude")
 	if err != nil {
 		return err
@@ -760,7 +764,7 @@ func EnsureWorktreeOperationalExcludes(repoPath, gitBin string) error {
 		return err
 	}
 	existing := string(existingBytes)
-	patterns, err := managedOperationalExcludePatterns(repoPath, gitBin)
+	patterns, err := managedOperationalExcludePatternsForRef(repoPath, gitBin, ref)
 	if err != nil {
 		return err
 	}
@@ -817,6 +821,10 @@ func resolveGitPath(repoPath, gitPath string) string {
 }
 
 func managedOperationalExcludePatterns(repoPath, gitBin string) ([]string, error) {
+	return managedOperationalExcludePatternsForRef(repoPath, gitBin, "")
+}
+
+func managedOperationalExcludePatternsForRef(repoPath, gitBin, ref string) ([]string, error) {
 	checkRoots := make([]string, 0, len(worktreeOperationalExcludePatterns))
 	for _, pattern := range worktreeOperationalExcludePatterns {
 		relPath := strings.TrimSuffix(pattern, "/")
@@ -825,7 +833,7 @@ func managedOperationalExcludePatterns(repoPath, gitBin string) ([]string, error
 		}
 		checkRoots = append(checkRoots, relPath)
 	}
-	tracked, err := repoTrackedRoots(repoPath, gitBin, checkRoots)
+	tracked, err := repoTrackedRootsForRef(repoPath, gitBin, ref, checkRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -938,6 +946,10 @@ func makeTreeUserWritable(path string) error {
 }
 
 func repoTrackedRoots(repoPath, gitBin string, roots []string) (map[string]bool, error) {
+	return repoTrackedRootsForRef(repoPath, gitBin, "", roots)
+}
+
+func repoTrackedRootsForRef(repoPath, gitBin, ref string, roots []string) (map[string]bool, error) {
 	tracked := make(map[string]bool, len(roots))
 	normalized := make([]string, 0, len(roots))
 	seen := make(map[string]struct{}, len(roots))
@@ -955,8 +967,14 @@ func repoTrackedRoots(repoPath, gitBin string, roots []string) (map[string]bool,
 	if len(normalized) == 0 {
 		return tracked, nil
 	}
-	args := make([]string, 0, 2+len(normalized))
-	args = append(args, "ls-files", "-z", "--")
+	var args []string
+	if trimmedRef := strings.TrimSpace(ref); trimmedRef != "" {
+		args = make([]string, 0, 6+len(normalized))
+		args = append(args, "ls-tree", "-r", "-z", "--name-only", trimmedRef, "--")
+	} else {
+		args = make([]string, 0, 3+len(normalized))
+		args = append(args, "ls-files", "-z", "--")
+	}
 	args = append(args, normalized...)
 	out, err := gitRawStdout(repoPath, gitBin, args...)
 	if err != nil {

@@ -785,10 +785,6 @@ func (o *Orchestrator) Run() (retErr error) {
 		return err
 	}
 	o.commitIdentity = identity
-	if err := o.ensureManagedOperationalExcludes(); err != nil {
-		o.reporter.StageFinished(prepareStage, nil, false, progressMessage(err))
-		return err
-	}
 	var err error
 	defaultBranch, err = ResolveDefaultBranch(o.managedRepoPath, o.config.GitBin)
 	if err != nil {
@@ -797,6 +793,10 @@ func (o *Orchestrator) Run() (retErr error) {
 	}
 	sourceSHA, err := RequireRemoteBranch(o.managedRepoPath, o.config.GitBin, o.config.SourceBranch)
 	if err != nil {
+		o.reporter.StageFinished(prepareStage, nil, false, progressMessage(err))
+		return err
+	}
+	if err := o.ensureManagedOperationalExcludes(sourceSHA); err != nil {
 		o.reporter.StageFinished(prepareStage, nil, false, progressMessage(err))
 		return err
 	}
@@ -1734,7 +1734,7 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 
 	parentCtx := o.commandContext()
 	stageCtx, cancelStage := context.WithCancel(parentCtx)
-	if err := o.ensureManagedOperationalExcludes(); err != nil {
+	if err := o.ensureManagedOperationalExcludes(candidateHead); err != nil {
 		cancelStage()
 		o.reporter.StageFinished("independent review stage", roundPtr(round), false, progressMessage(err))
 		return nil, err
@@ -1996,7 +1996,7 @@ func (o *Orchestrator) runExecuteStage(
 	defer func() {
 		err = errors.Join(err, RemoveWorktree(o.managedRepoPath, o.config.GitBin, executeWorktree))
 	}()
-	if err := o.ensureManagedOperationalExcludes(); err != nil {
+	if err := o.ensureManagedOperationalExcludes(candidateHead); err != nil {
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
@@ -2474,14 +2474,14 @@ func summarizePrivacyScanIssues(commitScanErr, fileScanErr error) string {
 	return strings.Join(issues, " | ")
 }
 
-func (o *Orchestrator) ensureManagedOperationalExcludes() error {
+func (o *Orchestrator) ensureManagedOperationalExcludes(ref string) error {
 	o.stateMu.Lock()
 	ready := o.operationalExcludesReady
 	o.stateMu.Unlock()
 	if ready {
 		return nil
 	}
-	if err := EnsureWorktreeOperationalExcludes(o.managedRepoPath, o.config.GitBin); err != nil {
+	if err := ensureWorktreeOperationalExcludesForRef(o.managedRepoPath, o.config.GitBin, ref); err != nil {
 		return err
 	}
 	o.stateMu.Lock()
@@ -3453,7 +3453,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	defer func() {
 		err = errors.Join(err, RemoveWorktree(o.managedRepoPath, o.config.GitBin, deliveryWorktree))
 	}()
-	if err := o.ensureManagedOperationalExcludes(); err != nil {
+	if err := o.ensureManagedOperationalExcludes(candidateHead); err != nil {
 		return DeliveryResult{}, err
 	}
 
