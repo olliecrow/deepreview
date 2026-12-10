@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1074,4 +1075,88 @@ func TestCloneFreshHandlesSymlinksReadOnlyStaleDirAndPrivateParent(t *testing.T)
 		t.Fatalf("CloneFresh replacing read-only stale dir failed: %v", err)
 	}
 	assertPerm(t, stale, privateDirMode)
+}
+
+func TestEnsureWorktreeOperationalExcludesConcurrentRace(t *testing.T) {
+	td := t.TempDir()
+	repo := filepath.Join(td, "repo")
+	initCommittedRepo(t, repo)
+
+	worktrees := make([]string, 4)
+	for i := range worktrees {
+		wt := filepath.Join(td, "wt-"+string(rune('a'+i)))
+		if err := AddDetachedWorktree(repo, "git", wt, "HEAD"); err != nil {
+			t.Fatalf("AddDetachedWorktree %d failed: %v", i, err)
+		}
+		worktrees[i] = wt
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(worktrees)*3)
+	for _, wt := range worktrees {
+		for iter := 0; iter < 3; iter++ {
+			wg.Add(1)
+			go func(path string) {
+				defer wg.Done()
+				if err := EnsureWorktreeOperationalExcludes(path, "git"); err != nil {
+					errCh <- err
+				}
+			}(wt)
+		}
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent EnsureWorktreeOperationalExcludes failed: %v", err)
+	}
+
+	excludeBytes, err := os.ReadFile(filepath.Join(repo, ".git", "info", "exclude"))
+	if err != nil {
+		t.Fatalf("read exclude: %v", err)
+	}
+	content := string(excludeBytes)
+	if count := strings.Count(content, operationalExcludeBlockStart); count != 1 {
+		t.Fatalf("expected 1 managed exclude block, got %d:\n%s", count, content)
+	}
+	if count := strings.Count(content, operationalExcludeBlockEnd); count != 1 {
+		t.Fatalf("expected 1 managed exclude block end, got %d:\n%s", count, content)
+	}
+}
+
+func TestRepoTrackedRootsBatchedCheck(t *testing.T) {
+	td := t.TempDir()
+	repo := filepath.Join(td, "repo")
+	initCommittedRepo(t, repo)
+
+	if err := os.MkdirAll(filepath.Join(repo, ".tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".tmp", "keep.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, ".cache-other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".cache-other", "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommand(t, td, "-C", repo, "add", ".tmp/keep.txt", ".cache-other/x.txt")
+	runGitCommand(t, td, "-C", repo, "commit", "-m", "track subset")
+
+	tracked, err := repoTrackedRoots(repo, "git", []string{".tmp", ".tmp/go-build-cache", ".cache", ".codex"})
+	if err != nil {
+		t.Fatalf("repoTrackedRoots failed: %v", err)
+	}
+	if !tracked[".tmp"] {
+		t.Fatalf("expected .tmp to be tracked, got %+v", tracked)
+	}
+	if tracked[".tmp/go-build-cache"] {
+		t.Fatalf("expected .tmp/go-build-cache to be untracked, got %+v", tracked)
+	}
+	if tracked[".cache"] {
+		t.Fatalf("expected .cache not to match .cache-other, got %+v", tracked)
+	}
+	if tracked[".codex"] {
+		t.Fatalf("expected .codex to be untracked, got %+v", tracked)
+	}
 }

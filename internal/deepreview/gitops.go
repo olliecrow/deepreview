@@ -9,8 +9,38 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	managedRepoLocksMu sync.Mutex
+	managedRepoLocks   = map[string]*sync.Mutex{}
+)
+
+func lockManagedRepo(path string) func() {
+	key := canonicalManagedRepoLockKey(path)
+	managedRepoLocksMu.Lock()
+	mu, ok := managedRepoLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		managedRepoLocks[key] = mu
+	}
+	managedRepoLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func canonicalManagedRepoLockKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if resolved, err := resolvePathWithParentSymlinks(cleaned); err == nil && resolved != "" {
+		return resolved
+	}
+	if abs, err := filepath.Abs(cleaned); err == nil && abs != "" {
+		return abs
+	}
+	return cleaned
+}
 
 var sanitizeSegmentRe = regexp.MustCompile(`[^A-Za-z0-9._/-]+`)
 var filesystemSafeKeyRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -126,9 +156,6 @@ func CloneFresh(repoPath, cloneSource, gitBin string) error {
 		return err
 	}
 
-	if _, err := RunCommand(managedPreparationArgs(gitBin, "-C", repoPath, "fetch", "--all", "--prune"), "", "", true, 0); err != nil {
-		return err
-	}
 	return chmodOwnedDirectory(repoPath)
 }
 
@@ -262,17 +289,23 @@ func ensureWorktreeParent(path string) error {
 }
 
 func AddDetachedWorktree(repoPath, gitBin, worktreePath, ref string) error {
+	return addDetachedWorktreeContext(currentRunCommandContext(), repoPath, gitBin, worktreePath, ref)
+}
+
+func addDetachedWorktreeContext(ctx context.Context, repoPath, gitBin, worktreePath, ref string) error {
+	unlock := lockManagedRepo(repoPath)
+	defer unlock()
 	if err := ensureWorktreeParent(filepath.Dir(worktreePath)); err != nil {
 		return err
 	}
-	_, err := RunCommand(managedPreparationArgs(gitBin, "-C", repoPath, "worktree", "add", "--detach", "--", worktreePath, ref), "", "", true, 0)
+	_, err := RunCommandContext(ctx, managedPreparationArgs(gitBin, "-C", repoPath, "worktree", "add", "--detach", "--", worktreePath, ref), "", "", true, 0)
 	if err != nil {
-		return errors.Join(err, removeFailedWorktreeAdd(repoPath, gitBin, worktreePath))
+		return errors.Join(err, removeFailedWorktreeAddUnlocked(repoPath, gitBin, worktreePath))
 	}
 	return nil
 }
 
-func removeFailedWorktreeAdd(repoPath, gitBin, worktreePath string) error {
+func removeFailedWorktreeAddUnlocked(repoPath, gitBin, worktreePath string) error {
 	info, err := os.Lstat(worktreePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -284,7 +317,9 @@ func removeFailedWorktreeAdd(repoPath, gitBin, worktreePath string) error {
 		return NewDeepReviewError("refusing to remove symlink left by worktree add: %s", worktreePath)
 	}
 	if ownedErr := assertOwnedLinkedWorktree(repoPath, worktreePath); ownedErr == nil {
-		return RemoveWorktree(repoPath, gitBin, worktreePath)
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeCleanupBudget)
+		defer cancel()
+		return removeWorktreeWithContextUnlocked(ctx, repoPath, gitBin, worktreePath)
 	}
 	if !info.IsDir() {
 		return nil
@@ -311,6 +346,12 @@ func RemoveWorktree(repoPath, gitBin, worktreePath string) error {
 }
 
 func removeWorktreeWithContext(ctx context.Context, repoPath, gitBin, worktreePath string) error {
+	unlock := lockManagedRepo(repoPath)
+	defer unlock()
+	return removeWorktreeWithContextUnlocked(ctx, repoPath, gitBin, worktreePath)
+}
+
+func removeWorktreeWithContextUnlocked(ctx context.Context, repoPath, gitBin, worktreePath string) error {
 	repoPath = filepath.Clean(repoPath)
 	worktreePath = filepath.Clean(worktreePath)
 	if err := refuseUnsafeCleanupPath(repoPath, worktreePath); err != nil {
@@ -707,6 +748,9 @@ func EnsureWorktreeOperationalExcludes(repoPath, gitBin string) error {
 		return err
 	}
 	excludePath = resolveGitPath(repoPath, excludePath)
+	unlock := lockManagedRepo(excludePath)
+	defer unlock()
+
 	existingBytes, err := os.ReadFile(excludePath)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -724,10 +768,41 @@ func EnsureWorktreeOperationalExcludes(repoPath, gitBin string) error {
 	if updated == existing {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+	return writeFileAtomicWithMode(excludePath, []byte(updated), 0o644)
+}
+
+func writeFileAtomicWithMode(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(excludePath, []byte(updated), 0o644)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func resolveGitPath(repoPath, gitPath string) string {
@@ -738,6 +813,18 @@ func resolveGitPath(repoPath, gitPath string) string {
 }
 
 func managedOperationalExcludePatterns(repoPath, gitBin string) ([]string, error) {
+	checkRoots := make([]string, 0, len(worktreeOperationalExcludePatterns))
+	for _, pattern := range worktreeOperationalExcludePatterns {
+		relPath := strings.TrimSuffix(pattern, "/")
+		if relPath == "" || relPath == ".deepreview" || relPath == ".tmp/deepreview" {
+			continue
+		}
+		checkRoots = append(checkRoots, relPath)
+	}
+	tracked, err := repoTrackedRoots(repoPath, gitBin, checkRoots)
+	if err != nil {
+		return nil, err
+	}
 	patterns := make([]string, 0, len(worktreeOperationalExcludePatterns))
 	for _, pattern := range worktreeOperationalExcludePatterns {
 		relPath := strings.TrimSuffix(pattern, "/")
@@ -748,11 +835,7 @@ func managedOperationalExcludePatterns(repoPath, gitBin string) ([]string, error
 			patterns = append(patterns, pattern)
 			continue
 		}
-		tracked, err := repoHasTrackedEntries(repoPath, gitBin, relPath)
-		if err != nil {
-			return nil, err
-		}
-		if tracked {
+		if tracked[relPath] {
 			continue
 		}
 		patterns = append(patterns, pattern)
@@ -780,16 +863,19 @@ func upsertManagedExcludeBlock(existing, block string) string {
 }
 
 func CleanupUntrackedOperationalArtifacts(repoPath, gitBin string) error {
+	roots := make([]string, 0, len(worktreeOperationalExcludePatterns))
 	for _, pattern := range worktreeOperationalExcludePatterns {
 		relPath := strings.TrimSuffix(pattern, "/")
-		if relPath == "" {
-			continue
+		if relPath != "" {
+			roots = append(roots, relPath)
 		}
-		tracked, err := repoHasTrackedEntries(repoPath, gitBin, relPath)
-		if err != nil {
-			return err
-		}
-		if tracked {
+	}
+	tracked, err := repoTrackedRoots(repoPath, gitBin, roots)
+	if err != nil {
+		return err
+	}
+	for _, relPath := range roots {
+		if tracked[relPath] {
 			continue
 		}
 		if err := removePathFromRoot(repoPath, filepath.FromSlash(relPath)); err != nil && !os.IsNotExist(err) {
@@ -847,12 +933,52 @@ func makeTreeUserWritable(path string) error {
 	})
 }
 
+func repoTrackedRoots(repoPath, gitBin string, roots []string) (map[string]bool, error) {
+	tracked := make(map[string]bool, len(roots))
+	normalized := make([]string, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		clean := strings.Trim(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(root)), "./"), "/")
+		if clean == "" {
+			continue
+		}
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		normalized = append(normalized, clean)
+	}
+	if len(normalized) == 0 {
+		return tracked, nil
+	}
+	args := make([]string, 0, 2+len(normalized))
+	args = append(args, "ls-files", "-z", "--")
+	args = append(args, normalized...)
+	out, err := gitRawStdout(repoPath, gitBin, args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range strings.Split(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		rel := strings.TrimPrefix(filepath.ToSlash(entry), "./")
+		for _, root := range normalized {
+			if rel == root || strings.HasPrefix(rel, root+"/") {
+				tracked[root] = true
+			}
+		}
+	}
+	return tracked, nil
+}
+
 func repoHasTrackedEntries(repoPath, gitBin, relPath string) (bool, error) {
-	out, err := Git(repoPath, gitBin, true, "ls-files", "--", relPath)
+	tracked, err := repoTrackedRoots(repoPath, gitBin, []string{relPath})
 	if err != nil {
 		return false, err
 	}
-	return strings.TrimSpace(out) != "", nil
+	clean := strings.Trim(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "./"), "/")
+	return tracked[clean], nil
 }
 
 func RefHasTrackedEntries(repoPath, gitBin, ref, relPath string) (bool, error) {

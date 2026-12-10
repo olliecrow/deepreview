@@ -237,3 +237,26 @@ func TestInspectRemoteRejectsDisallowedLocators(t *testing.T) {
 		}
 	}
 }
+
+func TestRepoInspectorCachesConfigOverridesPerRepo(t *testing.T) {
+	td := t.TempDir()
+	repo := createSyncedFilesystemRepo(t, "feature/test")
+	countFile := filepath.Join(td, "config-calls.log")
+	fakeGit := filepath.Join(td, "fake-git.sh")
+	writeShellScript(t, fakeGit, "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--get-regexp\" ]; then\n    printf 'call\\n' >> "+shellSingleQuote(countFile)+"\n    break\n  fi\ndone\nexec git \"$@\"\n")
+
+	inspector := newRepoInspector(fakeGit)
+	for i := 0; i < 4; i++ {
+		if _, err := inspector.gitOutput(repo, "rev-parse", "--verify", "HEAD"); err != nil {
+			t.Fatalf("inspector.gitOutput call %d failed: %v", i, err)
+		}
+	}
+	data, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read config calls log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 config override scan across 4 queries, got %d", len(lines))
+	}
+}

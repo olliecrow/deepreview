@@ -65,10 +65,14 @@ func resolveCallerCWDRepoState(gitBin string, cwdState *LocalGitHubRepoState) (*
 }
 
 func detectLocalRepoState(gitBin, path string) (*LocalGitHubRepoState, error) {
+	return detectLocalRepoStateWithInspector(newRepoInspector(gitBin), path)
+}
+
+func detectLocalRepoStateWithInspector(inspector *repoInspector, path string) (*LocalGitHubRepoState, error) {
 	if st, err := os.Stat(path); err != nil || !st.IsDir() {
 		return nil, nil
 	}
-	completed, err := inspectGit(gitBin, path, 0, "rev-parse", "--show-toplevel")
+	completed, err := inspector.git(path, 0, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +89,7 @@ func detectLocalRepoState(gitBin, path string) (*LocalGitHubRepoState, error) {
 		return nil, err
 	}
 
-	remoteURL, err := tryReadRemoteURL(gitBin, topLevel)
+	remoteURL, err := tryReadRemoteURL(inspector.gitBin, topLevel)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +112,7 @@ func detectLocalRepoState(gitBin, path string) (*LocalGitHubRepoState, error) {
 		state.Name = name
 	}
 
-	branchResult, err := inspectGit(gitBin, topLevel, 0, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branchResult, err := inspector.git(topLevel, 0, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
 		return nil, err
 	}
@@ -199,8 +203,9 @@ func ensureBranchReadyForRemoteReview(gitBin string, state *LocalGitHubRepoState
 	if state == nil {
 		return NewDeepReviewError("unable to validate local branch readiness: no local repository context")
 	}
+	inspector := newRepoInspector(gitBin)
 
-	status, err := inspectGitOutput(gitBin, state.Path, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty")
+	status, err := inspector.gitOutput(state.Path, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty")
 	if err != nil {
 		return err
 	}
@@ -208,16 +213,16 @@ func ensureBranchReadyForRemoteReview(gitBin string, state *LocalGitHubRepoState
 		return NewDeepReviewError("local tracked changes are present on `%s`; commit/stash tracked changes before running deepreview", branch)
 	}
 
-	upstreamRef, err := resolveUpstreamRef(gitBin, state.Path, branch)
+	upstreamRef, err := resolveUpstreamRefWithInspector(inspector, state.Path, branch)
 	if err != nil {
 		return err
 	}
 
-	localSHA, err := inspectGitOutput(gitBin, state.Path, "rev-parse", "--verify", "HEAD")
+	localSHA, err := inspector.gitOutput(state.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return err
 	}
-	upstreamSHA, err := remoteRefSHA(gitBin, state.Path, upstreamRef)
+	upstreamSHA, err := remoteRefSHAWithInspector(inspector, state.Path, upstreamRef)
 	if err != nil {
 		return err
 	}
@@ -225,7 +230,7 @@ func ensureBranchReadyForRemoteReview(gitBin string, state *LocalGitHubRepoState
 		return nil
 	}
 
-	behind, ahead, countsKnown := branchDivergenceAgainstCommit(gitBin, state.Path, upstreamSHA)
+	behind, ahead, countsKnown := branchDivergenceAgainstCommitWithInspector(inspector, state.Path, upstreamSHA)
 	message := "local branch `%s` is not synchronized with `%s` (local=%s remote=%s); commit/push/pull so remote matches local before review"
 	args := []any{
 		branch,
@@ -241,12 +246,16 @@ func ensureBranchReadyForRemoteReview(gitBin string, state *LocalGitHubRepoState
 }
 
 func remoteRefSHA(gitBin, repoPath, upstreamRef string) (string, error) {
+	return remoteRefSHAWithInspector(newRepoInspector(gitBin), repoPath, upstreamRef)
+}
+
+func remoteRefSHAWithInspector(inspector *repoInspector, repoPath, upstreamRef string) (string, error) {
 	parts := strings.SplitN(strings.TrimSpace(upstreamRef), "/", 2)
 	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
 		return "", NewDeepReviewError("unable to query upstream ref `%s`: unsupported upstream format", upstreamRef)
 	}
 
-	remoteURL, err := inspectGitOutput(gitBin, repoPath, "config", "--get", "--", "remote."+parts[0]+".url")
+	remoteURL, err := inspector.gitOutput(repoPath, "config", "--get", "--", "remote."+parts[0]+".url")
 	if err != nil {
 		return "", WrapDeepReviewError("unable to query upstream ref `%s` before readiness check: %w", upstreamRef, err)
 	}
@@ -257,7 +266,7 @@ func remoteRefSHA(gitBin, repoPath, upstreamRef string) (string, error) {
 	if err := validatePublicationLocator(remoteURL); err != nil {
 		return "", WrapDeepReviewError("unable to query upstream ref `%s` before readiness check: %w", upstreamRef, err)
 	}
-	sha, err := inspectRemoteRef(gitBin, remoteURL, "refs/heads/"+parts[1], branchReadinessRemoteTimeout)
+	sha, err := inspectRemoteRef(inspector.gitBin, remoteURL, "refs/heads/"+parts[1], branchReadinessRemoteTimeout)
 	if err != nil {
 		return "", WrapDeepReviewError("unable to query upstream ref `%s` before readiness check: %w", upstreamRef, err)
 	}
@@ -265,9 +274,13 @@ func remoteRefSHA(gitBin, repoPath, upstreamRef string) (string, error) {
 }
 
 func resolveUpstreamRef(gitBin, repoPath, branch string) (string, error) {
+	return resolveUpstreamRefWithInspector(newRepoInspector(gitBin), repoPath, branch)
+}
+
+func resolveUpstreamRefWithInspector(inspector *repoInspector, repoPath, branch string) (string, error) {
 	expected := "origin/" + branch
 	currentUpstream := ""
-	upstreamResult, err := inspectGit(gitBin, repoPath, 0, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+	upstreamResult, err := inspector.git(repoPath, 0, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
 	if err != nil {
 		return "", err
 	}
@@ -278,7 +291,7 @@ func resolveUpstreamRef(gitBin, repoPath, branch string) (string, error) {
 		}
 	}
 
-	fallbackResult, err := inspectGit(gitBin, repoPath, 0, "rev-parse", "--verify", "--quiet", expected)
+	fallbackResult, err := inspector.git(repoPath, 0, "rev-parse", "--verify", "--quiet", expected)
 	if err != nil {
 		return "", err
 	}
@@ -304,14 +317,18 @@ func resolveUpstreamRef(gitBin, repoPath, branch string) (string, error) {
 }
 
 func branchDivergenceAgainstCommit(gitBin, repoPath, commit string) (behind int, ahead int, ok bool) {
+	return branchDivergenceAgainstCommitWithInspector(newRepoInspector(gitBin), repoPath, commit)
+}
+
+func branchDivergenceAgainstCommitWithInspector(inspector *repoInspector, repoPath, commit string) (behind int, ahead int, ok bool) {
 	trimmed := strings.TrimSpace(commit)
 	if trimmed == "" {
 		return 0, 0, false
 	}
-	if _, err := inspectGitOutput(gitBin, repoPath, "cat-file", "-e", trimmed+"^{commit}"); err != nil {
+	if _, err := inspector.gitOutput(repoPath, "cat-file", "-e", trimmed+"^{commit}"); err != nil {
 		return 0, 0, false
 	}
-	out, err := inspectGitOutput(gitBin, repoPath, "rev-list", "--left-right", "--count", trimmed+"...HEAD")
+	out, err := inspector.gitOutput(repoPath, "rev-list", "--left-right", "--count", trimmed+"...HEAD")
 	if err != nil {
 		return 0, 0, false
 	}

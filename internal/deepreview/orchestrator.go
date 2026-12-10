@@ -22,28 +22,29 @@ import (
 )
 
 type Orchestrator struct {
-	config                ReviewConfig
-	promptsRoot           string
-	workspaceRoot         string
-	runRoot               string
-	repoIdentity          RepoIdentity
-	managedRepoPath       string
-	codexRunner           CodexRunner
-	reporter              ProgressReporter
-	stateMu               sync.RWMutex
-	pushCount             int
-	lastDelivery          *DeliveryResult
-	outcome               terminalOutcome
-	summaryDiagnostic     error
-	prDelivery            prDeliveryState
-	runLockPath           string
-	commitIdentity        CommitIdentity
-	reviewedCandidateHead string
-	preparedSourceSHA     string
-	preparedDefaultSHA    string
-	preparedDefaultBranch string
-	publicationEndpoint   string
-	commandCtx            context.Context
+	config                   ReviewConfig
+	promptsRoot              string
+	workspaceRoot            string
+	runRoot                  string
+	repoIdentity             RepoIdentity
+	managedRepoPath          string
+	codexRunner              CodexRunner
+	reporter                 ProgressReporter
+	stateMu                  sync.RWMutex
+	pushCount                int
+	lastDelivery             *DeliveryResult
+	outcome                  terminalOutcome
+	summaryDiagnostic        error
+	prDelivery               prDeliveryState
+	runLockPath              string
+	commitIdentity           CommitIdentity
+	reviewedCandidateHead    string
+	preparedSourceSHA        string
+	preparedDefaultSHA       string
+	preparedDefaultBranch    string
+	publicationEndpoint      string
+	commandCtx               context.Context
+	operationalExcludesReady bool
 }
 
 type prDeliveryState struct {
@@ -733,7 +734,7 @@ func (o *Orchestrator) Run() (retErr error) {
 		return err
 	}
 	o.commitIdentity = identity
-	if err := EnsureWorktreeOperationalExcludes(o.managedRepoPath, o.config.GitBin); err != nil {
+	if err := o.ensureManagedOperationalExcludes(); err != nil {
 		o.reporter.StageFinished(prepareStage, nil, false, progressMessage(err))
 		return err
 	}
@@ -1378,6 +1379,14 @@ func (o *Orchestrator) runPromptAttemptWithWatchdog(
 		case outcome := <-resultCh:
 			return outcome.result, outcome.err
 		case <-pollTicker.C:
+			if parent.Err() != nil {
+				cancelAttempt()
+				outcome := <-resultCh
+				if outcome.err != nil {
+					return CodexRunResult{}, outcome.err
+				}
+				return CodexRunResult{}, parent.Err()
+			}
 			if request.useGitStatus {
 				if sig, ok := o.gitStatusActivitySignature(attemptCtx, request.cwd); ok && sig != lastGitSignature {
 					lastGitSignature = sig
@@ -1393,6 +1402,12 @@ func (o *Orchestrator) runPromptAttemptWithWatchdog(
 			if policy.inactivity > 0 && silence >= policy.inactivity {
 				cancelAttempt()
 				outcome := <-resultCh
+				if parent.Err() != nil {
+					if outcome.err != nil {
+						return CodexRunResult{}, outcome.err
+					}
+					return CodexRunResult{}, parent.Err()
+				}
 				if outcome.err == nil {
 					return outcome.result, nil
 				}
@@ -1434,13 +1449,15 @@ func (t *promptActivityTracker) Silence() time.Duration {
 }
 
 func (o *Orchestrator) gitStatusActivitySignature(parent context.Context, cwd string) (string, bool) {
-	completed, err := RunCommandContext(
+	completed, err := RunCommandContextWithEnvAndCallbacks(
 		parent,
-		[]string{o.config.GitBin, "-C", cwd, "status", "--porcelain", "--untracked-files=all"},
+		[]string{o.config.GitBin, "-C", cwd, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"},
 		"",
+		withEnvOverride(os.Environ(), "GIT_OPTIONAL_LOCKS", "0"),
 		"",
 		false,
 		10*time.Second,
+		nil,
 	)
 	if err != nil {
 		return "", false
@@ -1568,13 +1585,11 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 
 	parentCtx := o.commandContext()
 	stageCtx, cancelStage := context.WithCancel(parentCtx)
-	previousCommandCtx := o.commandCtx
-	o.commandCtx = stageCtx
-	restoreCommandContext := setRunCommandContext(stageCtx)
-	defer func() {
-		o.commandCtx = previousCommandCtx
-		restoreCommandContext()
-	}()
+	if err := o.ensureManagedOperationalExcludes(); err != nil {
+		cancelStage()
+		o.reporter.StageFinished("independent review stage", roundPtr(round), false, progressMessage(err))
+		return nil, err
+	}
 
 	worktrees := make([]string, 0, o.config.Concurrency)
 	reviewPaths := make([]string, 0, o.config.Concurrency)
@@ -1597,13 +1612,10 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 		if err := mkdirPrivate(workerDir); err != nil {
 			return nil, err
 		}
-		if err := AddDetachedWorktree(o.managedRepoPath, o.config.GitBin, worktreePath, candidateHead); err != nil {
+		if err := addDetachedWorktreeContext(stageCtx, o.managedRepoPath, o.config.GitBin, worktreePath, candidateHead); err != nil {
 			return nil, err
 		}
 		worktrees = append(worktrees, worktreePath)
-		if err := EnsureWorktreeOperationalExcludes(worktreePath, o.config.GitBin); err != nil {
-			return nil, err
-		}
 		if err := mkdirAllFromRoot(worktreePath, ".deepreview"); err != nil {
 			return nil, err
 		}
@@ -1663,7 +1675,8 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 				},
 				monitoredPromptCallbacks{
 					onBeforeRetry: func(_ int, _ int, _ *promptInactivityError) error {
-						return prepareReviewWorkerRetry(
+						return prepareReviewWorkerRetryContext(
+							stageCtx,
 							o.managedRepoPath,
 							worktreePath,
 							o.config.GitBin,
@@ -1780,7 +1793,11 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 }
 
 func prepareReviewWorkerRetry(repoPath, worktreePath, gitBin, baselineRef, reviewPath, notesPath string) error {
-	if err := recreateDetachedPromptWorktree(repoPath, worktreePath, gitBin, baselineRef, nil); err != nil {
+	return prepareReviewWorkerRetryContext(currentRunCommandContext(), repoPath, worktreePath, gitBin, baselineRef, reviewPath, notesPath)
+}
+
+func prepareReviewWorkerRetryContext(ctx context.Context, repoPath, worktreePath, gitBin, baselineRef, reviewPath, notesPath string) error {
+	if err := recreateDetachedPromptWorktreeContext(ctx, repoPath, worktreePath, gitBin, baselineRef, nil); err != nil {
 		return err
 	}
 	for _, path := range []string{reviewPath, notesPath} {
@@ -1827,7 +1844,7 @@ func (o *Orchestrator) runExecuteStage(
 	defer func() {
 		err = errors.Join(err, RemoveWorktree(o.managedRepoPath, o.config.GitBin, executeWorktree))
 	}()
-	if err := EnsureWorktreeOperationalExcludes(executeWorktree, o.config.GitBin); err != nil {
+	if err := o.ensureManagedOperationalExcludes(); err != nil {
 		o.reporter.StageFinished("execute stage", roundPtr(round), false, progressMessage(err))
 		return RoundStatus{}, "", err
 	}
@@ -1936,6 +1953,7 @@ func (o *Orchestrator) runExecuteStage(
 			logPrefix,
 			[]string{
 				roundTriageWorktreePath,
+				roundTriageJSONWorktreePath,
 				roundPlanWorktreePath,
 				roundVerificationWorktreePath,
 				roundStatusWorktreePath,
@@ -2291,7 +2309,27 @@ func summarizePrivacyScanIssues(commitScanErr, fileScanErr error) string {
 	return strings.Join(issues, " | ")
 }
 
+func (o *Orchestrator) ensureManagedOperationalExcludes() error {
+	o.stateMu.Lock()
+	ready := o.operationalExcludesReady
+	o.stateMu.Unlock()
+	if ready {
+		return nil
+	}
+	if err := EnsureWorktreeOperationalExcludes(o.managedRepoPath, o.config.GitBin); err != nil {
+		return err
+	}
+	o.stateMu.Lock()
+	o.operationalExcludesReady = true
+	o.stateMu.Unlock()
+	return nil
+}
+
 func recreateDetachedPromptWorktree(repoPath, worktreePath, gitBin, baselineRef string, preservePaths []string) error {
+	return recreateDetachedPromptWorktreeContext(currentRunCommandContext(), repoPath, worktreePath, gitBin, baselineRef, preservePaths)
+}
+
+func recreateDetachedPromptWorktreeContext(ctx context.Context, repoPath, worktreePath, gitBin, baselineRef string, preservePaths []string) error {
 	snapshot, err := snapshotPaths(worktreePath, preservePaths)
 	if err != nil {
 		return err
@@ -2299,10 +2337,7 @@ func recreateDetachedPromptWorktree(repoPath, worktreePath, gitBin, baselineRef 
 	if err := RemoveWorktree(repoPath, gitBin, worktreePath); err != nil {
 		return err
 	}
-	if err := AddDetachedWorktree(repoPath, gitBin, worktreePath, baselineRef); err != nil {
-		return err
-	}
-	if err := EnsureWorktreeOperationalExcludes(worktreePath, gitBin); err != nil {
+	if err := addDetachedWorktreeContext(ctx, repoPath, gitBin, worktreePath, baselineRef); err != nil {
 		return err
 	}
 	return restoreSnapshot(worktreePath, snapshot)
@@ -3073,7 +3108,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	defer func() {
 		err = errors.Join(err, RemoveWorktree(o.managedRepoPath, o.config.GitBin, deliveryWorktree))
 	}()
-	if err := EnsureWorktreeOperationalExcludes(deliveryWorktree, o.config.GitBin); err != nil {
+	if err := o.ensureManagedOperationalExcludes(); err != nil {
 		return DeliveryResult{}, err
 	}
 

@@ -73,12 +73,57 @@ func inspectionConfigOverrides(gitBin, repoPath string) ([]string, error) {
 	return overrides, nil
 }
 
-// inspectGit runs a read-only Git query in an untrusted checkout.
-func inspectGit(gitBin, repoPath string, timeout time.Duration, args ...string) (CompletedProcess, error) {
-	overrides, err := inspectionConfigOverrides(gitBin, repoPath)
+// repoInspector caches safe inspection config overrides per repository within a
+// single inspection pass so repeated local git queries do not re-run
+// `git config --get-regexp`.
+type repoInspector struct {
+	gitBin    string
+	overrides map[string][]string
+}
+
+func newRepoInspector(gitBin string) *repoInspector {
+	return &repoInspector{
+		gitBin:    gitBin,
+		overrides: map[string][]string{},
+	}
+}
+
+func (r *repoInspector) configOverrides(repoPath string) ([]string, error) {
+	key := filepath.Clean(repoPath)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	if cached, ok := r.overrides[key]; ok {
+		return cached, nil
+	}
+	overrides, err := inspectionConfigOverrides(r.gitBin, repoPath)
+	if err != nil {
+		return nil, err
+	}
+	r.overrides[key] = overrides
+	return overrides, nil
+}
+
+func (r *repoInspector) git(repoPath string, timeout time.Duration, args ...string) (CompletedProcess, error) {
+	overrides, err := r.configOverrides(repoPath)
 	if err != nil {
 		return CompletedProcess{}, err
 	}
+	return inspectGitWithOverrides(r.gitBin, repoPath, timeout, overrides, args...)
+}
+
+func (r *repoInspector) gitOutput(repoPath string, args ...string) (string, error) {
+	completed, err := r.git(repoPath, 0, args...)
+	if err != nil {
+		return "", err
+	}
+	if completed.ReturnCode != 0 {
+		return "", NewDeepReviewError("git %s failed: %s", strings.Join(args, " "), firstOutputLine(completed.Stdout, completed.Stderr))
+	}
+	return strings.TrimSpace(completed.Stdout), nil
+}
+
+func inspectGitWithOverrides(gitBin, repoPath string, timeout time.Duration, overrides []string, args ...string) (CompletedProcess, error) {
 	if timeout <= 0 {
 		timeout = defaultCommandTimeout
 	}
@@ -88,6 +133,15 @@ func inspectGit(gitBin, repoPath string, timeout time.Duration, args ...string) 
 	}
 	command = append(command, args...)
 	return RunCommandContextWithEnvAndCallbacks(currentRunCommandContext(), command, "", inspectionEnv(), "", false, timeout, nil)
+}
+
+// inspectGit runs a read-only Git query in an untrusted checkout.
+func inspectGit(gitBin, repoPath string, timeout time.Duration, args ...string) (CompletedProcess, error) {
+	overrides, err := inspectionConfigOverrides(gitBin, repoPath)
+	if err != nil {
+		return CompletedProcess{}, err
+	}
+	return inspectGitWithOverrides(gitBin, repoPath, timeout, overrides, args...)
 }
 
 // inspectGitOutput runs inspectGit and returns trimmed stdout, failing on a

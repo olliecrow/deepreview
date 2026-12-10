@@ -2090,3 +2090,91 @@ func TestOrchestratorRunInterruptSkipsDraftPRAndSetsCanceledOutcome(t *testing.T
 		t.Fatalf("expected canceled RunFinished summary, got success=%v message=%q", snap.Success, snap.FinalMessage)
 	}
 }
+
+func TestGitStatusActivitySignatureUsesNoOptionalLocks(t *testing.T) {
+	td := t.TempDir()
+	argsFile := filepath.Join(td, "git-args.txt")
+	envFile := filepath.Join(td, "git-env.txt")
+	fakeGit := filepath.Join(td, "fake-git.sh")
+	writeShellScript(t, fakeGit, "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" > "+shellSingleQuote(argsFile)+"\nprintf '%s\\n' \"${GIT_OPTIONAL_LOCKS:-}\" > "+shellSingleQuote(envFile)+"\nprintf ' M file.go\\n'\n")
+
+	orchestrator := &Orchestrator{
+		config: ReviewConfig{GitBin: fakeGit},
+	}
+	sig, ok := orchestrator.gitStatusActivitySignature(context.Background(), td)
+	if !ok {
+		t.Fatal("expected gitStatusActivitySignature to succeed")
+	}
+	if strings.TrimSpace(sig) != "M file.go" {
+		t.Fatalf("unexpected signature: %q", sig)
+	}
+	argsBytes, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argsBytes), "--no-optional-locks") {
+		t.Fatalf("expected --no-optional-locks in git args, got %q", string(argsBytes))
+	}
+	envBytes, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(envBytes)) != "0" {
+		t.Fatalf("expected GIT_OPTIONAL_LOCKS=0, got %q", strings.TrimSpace(string(envBytes)))
+	}
+}
+
+func TestWatchdogParentCancelWinsOverInactivityTick(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitPath)+string(os.PathListSeparator)+"/bin")
+	t.Setenv(envRequireMulticodex, "")
+
+	td := t.TempDir()
+	fakeCodex := filepath.Join(td, "fake-codex.sh")
+	writeShellScript(t, fakeCodex, "#!/bin/sh\nset -eu\nexec sleep 30\n")
+
+	orchestrator := &Orchestrator{
+		config: ReviewConfig{
+			GitBin:             "git",
+			ReviewInactivity:   1 * time.Millisecond,
+			ReviewActivityPoll: 1 * time.Millisecond,
+			ReviewMaxRestarts:  2,
+		},
+		codexRunner: CodexRunner{
+			CodexBin: fakeCodex,
+			Timeout:  10 * time.Second,
+		},
+	}
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+
+	_, err = orchestrator.runPromptAttemptWithWatchdog(
+		parentCtx,
+		monitoredPromptRequest{
+			label:     "worker-01",
+			cwd:       td,
+			prompt:    "hello",
+			logPrefix: filepath.Join(td, "logs", "codex"),
+		},
+		promptWatchdogPolicy{
+			inactivity:   1 * time.Millisecond,
+			pollInterval: 1 * time.Millisecond,
+			maxRestarts:  2,
+		},
+		nil,
+	)
+	if err == nil {
+		t.Fatal("expected cancel error, got nil")
+	}
+	var inactivityErr *promptInactivityError
+	if errors.As(err, &inactivityErr) {
+		t.Fatalf("parent cancel must win over promptInactivityError, got %v", err)
+	}
+	if !isInterruptError(err) {
+		t.Fatalf("expected interrupt error when parent is canceled, got %v", err)
+	}
+}
