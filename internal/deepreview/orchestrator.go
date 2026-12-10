@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	promptpack "deepreview/prompts"
@@ -42,6 +43,24 @@ type Orchestrator struct {
 	commandCtx               context.Context
 	operationalExcludesReady bool
 	validatedDelivery        *validatedPublishableDelivery
+	inactivityRestarts       atomic.Int64
+}
+
+func (o *Orchestrator) RecordInactivityRestart() {
+	o.inactivityRestarts.Add(1)
+	if reporter, ok := o.reporter.(InactivityRestartAwareProgressReporter); ok {
+		reporter.RecordInactivityRestart()
+	}
+}
+
+func (o *Orchestrator) InactivityRestarts() int {
+	return int(o.inactivityRestarts.Load())
+}
+
+func (o *Orchestrator) collectRunHealth(mode string) (runHealthReport, error) {
+	report, err := collectRunHealth(o.runRoot, o.config.RunID, mode)
+	report.InactivityRestarts = o.InactivityRestarts()
+	return report, err
 }
 
 func NewOrchestrator(config ReviewConfig, reporter ProgressReporter) (*Orchestrator, error) {
@@ -501,7 +520,7 @@ func (o *Orchestrator) ensureTerminalFinalSummary(defaultBranch, candidateBranch
 		if runHealthArtifactsExist(o.runRoot) {
 			return nil
 		}
-		health, healthErr := collectRunHealth(o.runRoot, o.config.RunID, lastDelivery.Mode)
+		health, healthErr := o.collectRunHealth(lastDelivery.Mode)
 		if healthErr != nil {
 			return healthErr
 		}
@@ -517,7 +536,7 @@ func (o *Orchestrator) ensureTerminalFinalSummary(defaultBranch, candidateBranch
 		summaries = discovered
 	}
 	if len(summaries) == 0 {
-		health, healthErr := collectRunHealth(o.runRoot, o.config.RunID, lastDelivery.Mode)
+		health, healthErr := o.collectRunHealth(lastDelivery.Mode)
 		if healthErr == nil {
 			_ = writeRunHealthArtifacts(o.runRoot, health)
 		}
@@ -682,7 +701,7 @@ func (o *Orchestrator) writeFinalSummary(delivery DeliveryResult, summaries []st
 		rel := filepath.ToSlash(filepath.Join(filepath.Base(filepath.Dir(path)), "round-status.json"))
 		lines = append(lines, fmt.Sprintf("- `%s`: decision=`%s`, confidence=`%s`, reason=%s", rel, status.Decision, confidence, sanitizePublicText(reason)))
 	}
-	health, healthErr := collectRunHealth(o.runRoot, o.config.RunID, delivery.Mode)
+	health, healthErr := o.collectRunHealth(delivery.Mode)
 	if healthErr != nil {
 		lines = append(lines, "- health diagnostic: `run health collection was incomplete`")
 	}
@@ -690,6 +709,7 @@ func (o *Orchestrator) writeFinalSummary(delivery DeliveryResult, summaries []st
 		"",
 		"## run health",
 		fmt.Sprintf("- artifact: `%s`", runHealthMDName),
+		fmt.Sprintf("- inactivity restarts: `%d`", health.InactivityRestarts),
 		fmt.Sprintf("- stderr logs: `%d` total, `%d` non-empty", health.Artifacts.StderrLogs, health.Stderr.NonEmptyFiles),
 		fmt.Sprintf("- stderr signal counts: warnings=`%d`, errors=`%d`, long_lines=`%d`", health.Stderr.WarningLines, health.Stderr.ErrorLines, health.Stderr.LongLines),
 		fmt.Sprintf(

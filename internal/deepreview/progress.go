@@ -2,6 +2,7 @@ package deepreview
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,6 +34,10 @@ type MaxRoundsAwareProgressReporter interface {
 	SetMaxRounds(maxRounds int)
 }
 
+type InactivityRestartAwareProgressReporter interface {
+	RecordInactivityRestart()
+}
+
 type NullProgressReporter struct{}
 
 func (n *NullProgressReporter) RunStarted(string, string, string, string, string) {}
@@ -42,17 +47,18 @@ func (n *NullProgressReporter) StageFinished(string, *int, bool, string)        
 func (n *NullProgressReporter) RunFinished(bool, string)                          {}
 
 type ProgressSnapshot struct {
-	RunID         string
-	Repo          string
-	SourceBranch  string
-	Mode          string
-	MaxRounds     int
-	RunRoot       string
-	RunStartedAt  time.Time
-	RunFinishedAt *time.Time
-	Success       *bool
-	FinalMessage  string
-	Stages        []StageSnapshot
+	RunID              string
+	Repo               string
+	SourceBranch       string
+	Mode               string
+	MaxRounds          int
+	InactivityRestarts int
+	RunRoot            string
+	RunStartedAt       time.Time
+	RunFinishedAt      *time.Time
+	Success            *bool
+	FinalMessage       string
+	Stages             []StageSnapshot
 }
 
 type StageSnapshot struct {
@@ -64,18 +70,19 @@ type StageSnapshot struct {
 }
 
 type SharedProgressState struct {
-	mu            sync.Mutex
-	runID         string
-	repo          string
-	sourceBranch  string
-	mode          string
-	maxRounds     int
-	runRoot       string
-	runStartedAt  time.Time
-	runFinishedAt *time.Time
-	success       *bool
-	finalMessage  string
-	stages        []StageState
+	mu                 sync.Mutex
+	runID              string
+	repo               string
+	sourceBranch       string
+	mode               string
+	maxRounds          int
+	inactivityRestarts atomic.Int64
+	runRoot            string
+	runStartedAt       time.Time
+	runFinishedAt      *time.Time
+	success            *bool
+	finalMessage       string
+	stages             []StageState
 }
 
 func NewSharedProgressState() *SharedProgressState {
@@ -110,17 +117,18 @@ func (s *SharedProgressState) Snapshot() ProgressSnapshot {
 	}
 
 	return ProgressSnapshot{
-		RunID:         s.runID,
-		Repo:          s.repo,
-		SourceBranch:  s.sourceBranch,
-		Mode:          s.mode,
-		MaxRounds:     s.maxRounds,
-		RunRoot:       s.runRoot,
-		RunStartedAt:  s.runStartedAt,
-		RunFinishedAt: finished,
-		Success:       success,
-		FinalMessage:  s.finalMessage,
-		Stages:        stages,
+		RunID:              s.runID,
+		Repo:               s.repo,
+		SourceBranch:       s.sourceBranch,
+		Mode:               s.mode,
+		MaxRounds:          s.maxRounds,
+		InactivityRestarts: int(s.inactivityRestarts.Load()),
+		RunRoot:            s.runRoot,
+		RunStartedAt:       s.runStartedAt,
+		RunFinishedAt:      finished,
+		Success:            success,
+		FinalMessage:       s.finalMessage,
+		Stages:             stages,
 	}
 }
 
@@ -139,6 +147,10 @@ func (r *TUIProgressReporter) SetMaxRounds(maxRounds int) {
 		maxRounds = 0
 	}
 	r.state.maxRounds = maxRounds
+}
+
+func (r *TUIProgressReporter) RecordInactivityRestart() {
+	r.state.inactivityRestarts.Add(1)
 }
 
 func (r *TUIProgressReporter) RunStarted(runID, repo, sourceBranch, mode, runRoot string) {

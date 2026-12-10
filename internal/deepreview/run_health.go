@@ -21,15 +21,16 @@ const (
 )
 
 type runHealthReport struct {
-	RunID           string                  `json:"run_id"`
-	Mode            string                  `json:"mode"`
-	GeneratedAt     string                  `json:"generated_at"`
-	CompletedRounds int                     `json:"completed_rounds"`
-	HasFinalStatus  bool                    `json:"has_final_status"`
-	FinalStatus     *RoundStatus            `json:"final_status,omitempty"`
-	Artifacts       runHealthArtifactCounts `json:"artifacts"`
-	Stderr          runHealthStderrSummary  `json:"stderr"`
-	Diagnostics     []string                `json:"diagnostics,omitempty"`
+	RunID              string                  `json:"run_id"`
+	Mode               string                  `json:"mode"`
+	GeneratedAt        string                  `json:"generated_at"`
+	CompletedRounds    int                     `json:"completed_rounds"`
+	InactivityRestarts int                     `json:"inactivity_restarts"`
+	HasFinalStatus     bool                    `json:"has_final_status"`
+	FinalStatus        *RoundStatus            `json:"final_status,omitempty"`
+	Artifacts          runHealthArtifactCounts `json:"artifacts"`
+	Stderr             runHealthStderrSummary  `json:"stderr"`
+	Diagnostics        []string                `json:"diagnostics,omitempty"`
 }
 
 type runHealthArtifactCounts struct {
@@ -269,6 +270,7 @@ func buildRunHealthMarkdown(report runHealthReport) string {
 		fmt.Sprintf("- mode: `%s`", report.Mode),
 		fmt.Sprintf("- generated at: `%s`", report.GeneratedAt),
 		fmt.Sprintf("- completed rounds: `%d`", report.CompletedRounds),
+		fmt.Sprintf("- inactivity restarts: `%d`", report.InactivityRestarts),
 	}
 	if report.FinalStatus != nil {
 		lines = append(lines, fmt.Sprintf("- final review status: %s", sanitizePublicText(formatFinalReviewStatus(*report.FinalStatus))))

@@ -1837,6 +1837,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"o
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("STALL_MARKER", marker)
 	logPrefix := filepath.Join(t.TempDir(), "logs", "codex")
+	state := NewSharedProgressState()
 	o := &Orchestrator{
 		config: ReviewConfig{
 			ReviewInactivity:   300 * time.Millisecond,
@@ -1845,6 +1846,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"o
 			CodexBin:           "codex",
 		},
 		codexRunner: CodexRunner{CodexBin: "codex", Timeout: 8 * time.Second, RetainRawLogs: true},
+		reporter:    NewTUIProgressReporter(state),
 	}
 	result, restarts, err := o.runPromptWithWatchdog(
 		context.Background(),
@@ -1865,6 +1867,12 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"o
 	}
 	if restarts != 1 {
 		t.Fatalf("restarts = %d", restarts)
+	}
+	if o.InactivityRestarts() != 1 {
+		t.Fatalf("orchestrator inactivity restarts = %d, want 1", o.InactivityRestarts())
+	}
+	if snap := state.Snapshot(); snap.InactivityRestarts != 1 {
+		t.Fatalf("progress snapshot inactivity restarts = %d, want 1", snap.InactivityRestarts)
 	}
 	if result.ThreadID != "thread-ok" {
 		t.Fatalf("thread id = %q", result.ThreadID)
@@ -2728,5 +2736,44 @@ exit 0
 	}
 	if _, statErr := os.Stat(filepath.Join(o.RunRoot(), runHealthJSONName)); statErr != nil {
 		t.Fatalf("expected run-health.json to be written on post-PR validation failure: %v", statErr)
+	}
+}
+
+func TestSummarizeReviewVerdictCountsMaterialFindings(t *testing.T) {
+	markdown := strings.Join([]string{
+		"# Independent Review 01",
+		"",
+		"## Verdict",
+		"- `material_findings_found: yes`",
+		"- `merge_readiness: needs_fixes`",
+		"",
+		"## Material Findings",
+		"### Race condition in worker cleanup",
+		"- Impact: `material`",
+		"```markdown",
+		"### Not a real finding inside a code block",
+		"```",
+		"### Unvalidated path segment",
+		"- Impact: `material`",
+		"",
+		"## Verification ideas",
+		"### Subheading outside Material Findings",
+	}, "\n")
+
+	got := summarizeReviewVerdict("review-01.md", markdown)
+	for _, want := range []string{
+		"- `review-01.md`",
+		"  - `material_findings_found: yes`",
+		"  - `merge_readiness: needs_fixes`",
+		"  - material findings listed: 2",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in manifest summary, got:\n%s", want, got)
+		}
+	}
+
+	emptyGot := summarizeReviewVerdict("review-02.md", "# Independent Review 02\n\n## Verdict\n- `material_findings_found: no`\n\n## Material Findings\nNone.\n")
+	if !strings.Contains(emptyGot, "  - material findings listed: 0") {
+		t.Fatalf("expected 0 material findings listed, got:\n%s", emptyGot)
 	}
 }

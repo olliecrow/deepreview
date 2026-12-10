@@ -2,6 +2,7 @@ package deepreview
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,5 +81,65 @@ func TestCollectRunHealthReportsUnreadableStderrLog(t *testing.T) {
 	}
 	if report.Stderr.NonEmptyFiles != 0 {
 		t.Fatalf("unreadable log was treated as content: %+v", report.Stderr)
+	}
+}
+
+func TestRunHealthAndFinalSummaryIncludeInactivityRestartsWithoutRawLogs(t *testing.T) {
+	dir := t.TempDir()
+	orchestrator := &Orchestrator{
+		config: ReviewConfig{
+			RunID:         "run-restarts-1",
+			Mode:          ModePR,
+			RetainRawLogs: false,
+		},
+		runRoot:   dir,
+		pushCount: 1,
+	}
+	orchestrator.RecordInactivityRestart()
+	orchestrator.RecordInactivityRestart()
+	if got := orchestrator.InactivityRestarts(); got != 2 {
+		t.Fatalf("expected 2 inactivity restarts, got %d", got)
+	}
+
+	delivery := DeliveryResult{
+		Mode:          ModePR,
+		PushedRefspec: "abc:refs/heads/deepreview/main/run-restarts-1",
+		PRURL:         "https://example.com/pull/2",
+		Publication:   publicationPRCreated,
+	}
+	if err := orchestrator.writeFinalSummary(delivery, nil); err != nil {
+		t.Fatalf("writeFinalSummary failed: %v", err)
+	}
+
+	summaryBytes, err := os.ReadFile(filepath.Join(dir, "final-summary.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryText := string(summaryBytes)
+	if !strings.Contains(summaryText, "## run health") || !strings.Contains(summaryText, "- inactivity restarts: `2`") {
+		t.Fatalf("expected inactivity restarts in final-summary.md, got:\n%s", summaryText)
+	}
+	if err := assertPublicTextSafe(summaryText, "final summary"); err != nil {
+		t.Fatalf("final summary failed public-text safety check: %v", err)
+	}
+
+	healthMDBytes, err := os.ReadFile(filepath.Join(dir, runHealthMDName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(healthMDBytes), "- inactivity restarts: `2`") {
+		t.Fatalf("expected inactivity restarts in run-health.md, got:\n%s", string(healthMDBytes))
+	}
+
+	healthJSONBytes, err := os.ReadFile(filepath.Join(dir, runHealthJSONName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed runHealthReport
+	if err := json.Unmarshal(healthJSONBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal run-health.json failed: %v", err)
+	}
+	if parsed.InactivityRestarts != 2 {
+		t.Fatalf("expected inactivity_restarts=2 in run-health.json, got %d", parsed.InactivityRestarts)
 	}
 }

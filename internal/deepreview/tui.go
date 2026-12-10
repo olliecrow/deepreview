@@ -311,13 +311,18 @@ func (m tuiModel) View() string {
 		failedChipStyle = chipBaseStyle.Foreground(lipgloss.Color("231")).Background(lipgloss.Color("160"))
 	}
 	failedChip := chip(failedChipStyle, fmt.Sprintf("FAILED %d", failedCount))
-	badgeLine := joinChipsWithinWidth([]string{
+	chips := []string{
 		chip(runChipStyle, runState),
 		stageChip,
 		runningChip,
 		doneChip,
 		failedChip,
-	}, panelWidth)
+	}
+	if snapshot.InactivityRestarts > 0 {
+		restartChipStyle := chipBaseStyle.Foreground(lipgloss.Color("16")).Background(lipgloss.Color("214"))
+		chips = append(chips, chip(restartChipStyle, fmt.Sprintf("RESTARTS %d", snapshot.InactivityRestarts)))
+	}
+	badgeLine := joinChipsWithinWidth(chips, panelWidth)
 	lines = append(lines, badgeLine+ansiReset)
 
 	activity := latestActivity(snapshot)

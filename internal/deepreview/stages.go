@@ -774,17 +774,29 @@ func summarizeReviewVerdict(reportName, markdown string) string {
 	lines := strings.Split(markdown, "\n")
 	summary := []string{fmt.Sprintf("- `%s`", reportName)}
 	section := ""
+	findingCount := 0
+	inFence := false
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
-		switch {
-		case strings.HasPrefix(line, "## "):
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
 			section = strings.TrimSpace(strings.TrimPrefix(line, "## "))
 			continue
 		}
 		if strings.EqualFold(section, "Verdict") && strings.HasPrefix(line, "- ") {
 			summary = append(summary, "  "+trimForDisplay(line, 280))
 		}
+		if strings.EqualFold(section, "Material Findings") && strings.HasPrefix(line, "### ") {
+			findingCount++
+		}
 	}
+	summary = append(summary, fmt.Sprintf("  - material findings listed: %d", findingCount))
 	return strings.Join(summary, "\n")
 }
 func readRoundStatus(path string) (RoundStatus, error) {

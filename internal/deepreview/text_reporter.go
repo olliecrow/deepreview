@@ -11,6 +11,7 @@ import (
 type TextProgressReporter struct {
 	mu         sync.Mutex
 	out        io.Writer
+	maxRounds  int
 	runStarted time.Time
 	stageStart map[string]time.Time
 }
@@ -25,6 +26,15 @@ func NewTextProgressReporter(out io.Writer) *TextProgressReporter {
 	}
 }
 
+func (r *TextProgressReporter) SetMaxRounds(maxRounds int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if maxRounds < 0 {
+		maxRounds = 0
+	}
+	r.maxRounds = maxRounds
+}
+
 func (r *TextProgressReporter) RunStarted(runID, repo, sourceBranch, mode, runRoot string) {
 	r.mu.Lock()
 	r.runStarted = time.Now()
@@ -36,12 +46,16 @@ func (r *TextProgressReporter) RunStarted(runID, repo, sourceBranch, mode, runRo
 func (r *TextProgressReporter) StageStarted(stageName string, roundNumber *int, message string) {
 	r.mu.Lock()
 	r.stageStart[stageKey(stageName, roundNumber)] = time.Now()
+	maxRounds := r.maxRounds
 	r.mu.Unlock()
-	r.printf("[stage-start] %s %s | %s", formatRound(roundNumber), stageName, message)
+	r.printf("[stage-start] %s %s | %s", formatRoundWithMax(roundNumber, maxRounds), stageName, message)
 }
 
 func (r *TextProgressReporter) StageProgress(stageName, message string, roundNumber *int) {
-	r.printf("[stage-progress] %s %s | %s", formatRound(roundNumber), stageName, message)
+	r.mu.Lock()
+	maxRounds := r.maxRounds
+	r.mu.Unlock()
+	r.printf("[stage-progress] %s %s | %s", formatRoundWithMax(roundNumber, maxRounds), stageName, message)
 }
 
 func (r *TextProgressReporter) StageFinished(stageName string, roundNumber *int, success bool, message string) {
@@ -52,12 +66,13 @@ func (r *TextProgressReporter) StageFinished(stageName string, roundNumber *int,
 	key := stageKey(stageName, roundNumber)
 	elapsed := ""
 	r.mu.Lock()
+	maxRounds := r.maxRounds
 	if started, ok := r.stageStart[key]; ok {
 		elapsed = " elapsed=" + fmtDuration(time.Since(started))
 		delete(r.stageStart, key)
 	}
 	r.mu.Unlock()
-	r.printf("[stage-%s] %s %s | %s%s", status, formatRound(roundNumber), stageName, message, elapsed)
+	r.printf("[stage-%s] %s %s | %s%s", status, formatRoundWithMax(roundNumber, maxRounds), stageName, message, elapsed)
 }
 
 func (r *TextProgressReporter) RunFinished(success bool, message string) {
@@ -75,8 +90,15 @@ func (r *TextProgressReporter) RunFinished(success bool, message string) {
 }
 
 func formatRound(roundNumber *int) string {
+	return formatRoundWithMax(roundNumber, 0)
+}
+
+func formatRoundWithMax(roundNumber *int, maxRounds int) string {
 	if roundNumber == nil {
 		return "global"
+	}
+	if maxRounds > 0 {
+		return fmt.Sprintf("round=%d/%d", *roundNumber, maxRounds)
 	}
 	return fmt.Sprintf("round=%d", *roundNumber)
 }

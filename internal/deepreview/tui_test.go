@@ -990,3 +990,27 @@ func TestRunTUIWithWorkerCtrlCReturnsInterruptExitCode(t *testing.T) {
 		t.Fatalf("expected exit code 130, got %d", code)
 	}
 }
+
+func TestTUIShowsRestartsWarningChipOnlyWhenPositive(t *testing.T) {
+	state := NewSharedProgressState()
+	reporter := NewTUIProgressReporter(state)
+	var _ InactivityRestartAwareProgressReporter = reporter
+	reporter.RunStarted("run-restarts", "owner/repo", "feature/x", ModePR, "/tmp/run")
+	reporter.StageStarted("independent review stage", roundPtr(1), "running")
+
+	doneCh := make(chan error, 1)
+	model := newTUIModel(state, doneCh, nil, 120, 30)
+
+	plainBefore := ansi.Strip(model.View())
+	if strings.Contains(plainBefore, "RESTARTS") {
+		t.Fatalf("did not expect RESTARTS chip when inactivityRestarts == 0, got:\n%s", plainBefore)
+	}
+
+	reporter.RecordInactivityRestart()
+	reporter.RecordInactivityRestart()
+
+	plainAfter := ansi.Strip(model.View())
+	if !strings.Contains(plainAfter, "RESTARTS 2") {
+		t.Fatalf("expected RESTARTS 2 chip when inactivityRestarts == 2, got:\n%s", plainAfter)
+	}
+}

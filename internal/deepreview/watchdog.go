@@ -102,6 +102,7 @@ func (o *Orchestrator) runPromptWithWatchdog(
 			)
 		}
 		restarts++
+		o.RecordInactivityRestart()
 		if callbacks.onBeforeRetry != nil {
 			if retryErr := callbacks.onBeforeRetry(attempt+1, maxAttempts, inactivityErr); retryErr != nil {
 				return CodexRunResult{}, restarts, retryErr
