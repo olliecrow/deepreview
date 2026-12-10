@@ -46,10 +46,10 @@ func resolveCallerCWDRepoState(gitBin string, cwdState *LocalGitHubRepoState) (*
 	}
 	state, err := detectLocalRepoState(gitBin, callerCWD)
 	if err != nil {
-		return nil, true, NewDeepReviewError(
-			"%s is set but could not be resolved; unset it or point it at the original repo checkout: %s",
+		return nil, true, WrapDeepReviewError(
+			"%s is set but could not be resolved; unset it or point it at the original repo checkout: %w",
 			deepreviewCallerCWDEnv,
-			err.Error(),
+			err,
 		)
 	}
 	if state == nil {
@@ -248,18 +248,18 @@ func remoteRefSHA(gitBin, repoPath, upstreamRef string) (string, error) {
 
 	remoteURL, err := inspectGitOutput(gitBin, repoPath, "config", "--get", "--", "remote."+parts[0]+".url")
 	if err != nil {
-		return "", NewDeepReviewError("unable to query upstream ref `%s` before readiness check: %s", upstreamRef, err.Error())
+		return "", WrapDeepReviewError("unable to query upstream ref `%s` before readiness check: %w", upstreamRef, err)
 	}
 	// ls-remote runs outside the checkout, so resolve a relative path here.
 	if localPath, ok := localCloneSource(remoteURL, repoPath); ok {
 		remoteURL = localPath
 	}
 	if err := validatePublicationLocator(remoteURL); err != nil {
-		return "", NewDeepReviewError("unable to query upstream ref `%s` before readiness check: %s", upstreamRef, err.Error())
+		return "", WrapDeepReviewError("unable to query upstream ref `%s` before readiness check: %w", upstreamRef, err)
 	}
 	sha, err := inspectRemoteRef(gitBin, remoteURL, "refs/heads/"+parts[1], branchReadinessRemoteTimeout)
 	if err != nil {
-		return "", NewDeepReviewError("unable to query upstream ref `%s` before readiness check: %s", upstreamRef, err.Error())
+		return "", WrapDeepReviewError("unable to query upstream ref `%s` before readiness check: %w", upstreamRef, err)
 	}
 	return sha, nil
 }

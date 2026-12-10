@@ -1465,3 +1465,92 @@ func TestReadCompletionReviewSnapshotIgnoresMissingRoundRecord(t *testing.T) {
 		t.Fatalf("expected committed round status to win, got %q", snapshot.FinalStatus.Reason)
 	}
 }
+
+func TestCleanupInterruptedRunArtifactsSkipsMissingRunRootAndCleansPolicyWorktree(t *testing.T) {
+	missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := cleanupInterruptedRunArtifacts(missingRoot, "git"); err != nil {
+		t.Fatalf("expected nil for missing runRoot, got %v", err)
+	}
+	if _, err := os.Stat(missingRoot); !os.IsNotExist(err) {
+		t.Fatalf("cleanup should not create missing runRoot, stat err=%v", err)
+	}
+
+	td := t.TempDir()
+	repo := filepath.Join(td, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommand(t, td, "init", "-b", "main", repo)
+	runGitCommand(t, td, "-C", repo, "config", "user.name", "Test User")
+	runGitCommand(t, td, "-C", repo, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommand(t, td, "-C", repo, "add", "README.md")
+	runGitCommand(t, td, "-C", repo, "commit", "-m", "init")
+	head := strings.TrimSpace(runGitCommand(t, td, "-C", repo, "rev-parse", "HEAD"))
+
+	runRoot := filepath.Join(td, "runs", "run-policy-cleanup")
+	policyWorktree := filepath.Join(runRoot, "tmp", "push-range-policy-12345")
+	if err := os.MkdirAll(filepath.Dir(policyWorktree), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddDetachedWorktree(repo, "git", policyWorktree, head); err != nil {
+		t.Fatalf("AddDetachedWorktree failed: %v", err)
+	}
+
+	if err := cleanupInterruptedRunArtifacts(runRoot, "git"); err != nil {
+		t.Fatalf("cleanupInterruptedRunArtifacts failed: %v", err)
+	}
+	if _, err := os.Stat(policyWorktree); !os.IsNotExist(err) {
+		t.Fatalf("expected push-range-policy worktree to be removed, err=%v", err)
+	}
+	list := runGitCommand(t, td, "-C", repo, "worktree", "list", "--porcelain")
+	if strings.Contains(list, policyWorktree) {
+		t.Fatalf("policy worktree registration remained:\n%s", list)
+	}
+}
+
+func TestPrintFailureArtifactSummaryWithOutcomeCanceled(t *testing.T) {
+	var out strings.Builder
+	config := ReviewConfig{
+		WorkspaceRoot: t.TempDir(),
+		RunID:         "20260323T114331Z-cancel01",
+		Repo:          "owner/repo",
+		SourceBranch:  "main",
+	}
+	printFailureArtifactSummaryWithOutcome(&out, nil, config, outcomeCanceled)
+	text := out.String()
+	if !strings.Contains(text, "outcome: canceled\n") {
+		t.Fatalf("expected canceled outcome, got:\n%s", text)
+	}
+}
+
+func TestPrintCompletionSummaryNotesRetainedRawLogs(t *testing.T) {
+	runRoot := t.TempDir()
+	orchestrator := &Orchestrator{
+		runRoot: runRoot,
+		lastDelivery: &DeliveryResult{
+			Mode:       ModePR,
+			Skipped:    true,
+			SkipReason: "no deliverable repository changes were produced",
+		},
+	}
+	config := ReviewConfig{
+		RunID:         "20260323T114331Z-rawlogs",
+		Repo:          "owner/repo",
+		SourceBranch:  "main",
+		Mode:          ModePR,
+		RetainRawLogs: true,
+	}
+	_, stdout, stderr := captureCommandOutput(t, func() int {
+		printCompletionSummary(orchestrator, config)
+		return 0
+	})
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got %q", stderr)
+	}
+	if !strings.Contains(stdout, "raw codex logs: retained") {
+		t.Fatalf("expected retained raw logs note in completion summary, got:\n%s", stdout)
+	}
+}

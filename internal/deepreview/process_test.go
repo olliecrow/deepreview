@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -272,6 +273,92 @@ func TestRunCommandSessionTerminateDoesNotKillOtherSession(t *testing.T) {
 	cancelA()
 	assertCommandCanceled(t, done, started)
 	assertPIDGone(t, pid)
+}
+
+func TestWaitForCommandsToExitDrainsSessionPIDs(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "session-wait.pid")
+	script := filepath.Join(dir, "session-wait.sh")
+	writeShellScript(t, script, "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > "+shellSingleQuote(pidFile)+"\nsleep 0.25\n")
+
+	session := newProcessSession()
+	ctx := contextWithProcessSession(context.Background(), session)
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunCommandContext(ctx, []string{"/bin/sh", script}, "", "", true, 5*time.Second)
+		done <- err
+	}()
+	_ = waitForPIDFile(t, pidFile)
+
+	waitForCommandsToExit(ctx, 3*time.Second)
+	if count := session.activeCount(); count != 0 {
+		t.Fatalf("expected session active count to drain to 0, got %d", count)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("unexpected command error: %v", err)
+	}
+}
+
+func TestTailBufferRingWrapAndConcurrentRace(t *testing.T) {
+	tb := &tailBuffer{max: 5}
+	tb.Write([]byte("ab"))
+	if got := tb.String(); got != "ab" {
+		t.Fatalf("got %q, want %q", got, "ab")
+	}
+	tb.Write([]byte("cde"))
+	if got := tb.String(); got != "abcde" {
+		t.Fatalf("got %q, want %q", got, "abcde")
+	}
+	tb.Write([]byte("fg"))
+	if got := tb.String(); got != "cdefg" {
+		t.Fatalf("got %q, want %q", got, "cdefg")
+	}
+	tb.Write([]byte("hi"))
+	if got := tb.String(); got != "efghi" {
+		t.Fatalf("got %q, want %q", got, "efghi")
+	}
+	tb.Write([]byte("jk"))
+	if got := tb.String(); got != "ghijk" {
+		t.Fatalf("got %q, want %q", got, "ghijk")
+	}
+	tb.Write([]byte("123456"))
+	if got := tb.String(); got != "23456" {
+		t.Fatalf("got %q, want %q", got, "23456")
+	}
+
+	concurrent := &tailBuffer{max: 64}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				concurrent.Write([]byte("0123456789"))
+				_ = concurrent.String()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := len(concurrent.String()); got != 64 {
+		t.Fatalf("expected concurrent tail length 64, got %d", got)
+	}
+}
+
+func TestRunCommandContextAppliesDefaultTimeoutWhenNonPositive(t *testing.T) {
+	previous := defaultCommandTimeout
+	defaultCommandTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { defaultCommandTimeout = previous })
+
+	for _, timeout := range []time.Duration{0, -1 * time.Second} {
+		_, err := RunCommandContext(context.Background(), []string{"/bin/sleep", "5"}, "", "", true, timeout)
+		if err == nil {
+			t.Fatalf("timeout=%v: expected timeout error", timeout)
+		}
+		var commandErr *CommandExecutionError
+		if !errors.As(err, &commandErr) || !commandErr.TimedOut {
+			t.Fatalf("timeout=%v: expected CommandExecutionError with TimedOut=true, got %v", timeout, err)
+		}
+	}
 }
 
 func assertCommandCanceled(t *testing.T, done <-chan error, started time.Time) {

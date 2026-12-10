@@ -95,11 +95,35 @@ func (d DeliveryResult) showCommitsURL() bool {
 	}
 }
 
+func (o *Orchestrator) setLastDelivery(delivery *DeliveryResult) {
+	if o == nil {
+		return
+	}
+	var stored *DeliveryResult
+	if delivery != nil {
+		copyValue := *delivery
+		stored = &copyValue
+	}
+	o.stateMu.Lock()
+	o.lastDelivery = stored
+	o.stateMu.Unlock()
+}
+
+func (o *Orchestrator) setOutcome(outcome terminalOutcome) {
+	if o == nil {
+		return
+	}
+	o.stateMu.Lock()
+	o.outcome = outcome
+	o.stateMu.Unlock()
+}
+
 func (o *Orchestrator) hasPublishedDelivery() bool {
-	if o == nil || o.lastDelivery == nil {
+	delivery := o.LastDelivery()
+	if delivery == nil {
 		return false
 	}
-	switch o.lastDelivery.publicationState() {
+	switch delivery.publicationState() {
 	case publicationPushed, publicationPRCreated:
 		return true
 	default:
@@ -111,25 +135,33 @@ func (o *Orchestrator) noteSummaryDiagnostic(err error) {
 	if o == nil || err == nil {
 		return
 	}
+	o.stateMu.Lock()
 	if o.summaryDiagnostic == nil {
 		o.summaryDiagnostic = err
-		return
+	} else {
+		o.summaryDiagnostic = errors.Join(o.summaryDiagnostic, err)
 	}
-	o.summaryDiagnostic = errors.Join(o.summaryDiagnostic, err)
+	o.stateMu.Unlock()
 }
 
 func (o *Orchestrator) SummaryDiagnostic() error {
 	if o == nil {
 		return nil
 	}
-	return o.summaryDiagnostic
+	o.stateMu.RLock()
+	diag := o.summaryDiagnostic
+	o.stateMu.RUnlock()
+	return diag
 }
 
 func (o *Orchestrator) Outcome() string {
 	if o == nil {
 		return ""
 	}
-	return string(o.outcome)
+	o.stateMu.RLock()
+	outcome := o.outcome
+	o.stateMu.RUnlock()
+	return string(outcome)
 }
 
 // noteObservationalSummaryError keeps a published or incomplete result when
@@ -138,7 +170,8 @@ func (o *Orchestrator) noteObservationalSummaryError(err error) error {
 	if err == nil {
 		return nil
 	}
-	incomplete := o != nil && o.lastDelivery != nil && o.lastDelivery.Incomplete
+	delivery := o.LastDelivery()
+	incomplete := delivery != nil && delivery.Incomplete
 	if o.hasPublishedDelivery() || incomplete {
 		o.noteSummaryDiagnostic(err)
 		return nil
@@ -147,7 +180,7 @@ func (o *Orchestrator) noteObservationalSummaryError(err error) error {
 }
 
 func (o *Orchestrator) acceptDeliverySummary(delivery DeliveryResult, summaries []string) error {
-	o.lastDelivery = &delivery
+	o.setLastDelivery(&delivery)
 	if err := o.writeFinalSummary(delivery, summaries); err != nil {
 		if kept := o.noteObservationalSummaryError(err); kept != nil {
 			return kept

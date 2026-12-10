@@ -30,6 +30,7 @@ type Orchestrator struct {
 	managedRepoPath       string
 	codexRunner           CodexRunner
 	reporter              ProgressReporter
+	stateMu               sync.RWMutex
 	pushCount             int
 	lastDelivery          *DeliveryResult
 	outcome               terminalOutcome
@@ -148,6 +149,11 @@ func (o *Orchestrator) ManagedRepoPath() string {
 }
 
 func (o *Orchestrator) LastDelivery() *DeliveryResult {
+	if o == nil {
+		return nil
+	}
+	o.stateMu.RLock()
+	defer o.stateMu.RUnlock()
 	if o.lastDelivery == nil {
 		return nil
 	}
@@ -452,7 +458,7 @@ func readGitRemoteURL(repoPath, gitBin string, push bool) (string, error) {
 	args = append(args, "--", "origin")
 	completed, err := RunCommand(args, "", "", true, 0)
 	if err != nil {
-		return "", NewDeepReviewError("publication remote URL is unavailable")
+		return "", wrapDeepReviewErrorCause(err, "publication remote URL is unavailable")
 	}
 	var urls []string
 	for _, line := range strings.Split(completed.Stdout, "\n") {
@@ -633,9 +639,6 @@ func (o *Orchestrator) Run() (retErr error) {
 	if err := mkdirPrivate(filepath.Join(o.runRoot, "logs")); err != nil {
 		return err
 	}
-	if o.config.RetainRawLogs {
-		fmt.Fprintf(os.Stderr, "deepreview: retaining raw Codex logs for this run. These files can contain source, credentials, and prompts. Delete this run's directory under runs/ when you no longer need them.\n")
-	}
 	if err := o.writeRunConfig(); err != nil {
 		return err
 	}
@@ -651,11 +654,16 @@ func (o *Orchestrator) Run() (retErr error) {
 		successMessage  string
 	)
 	defer func() {
+		if isInterruptError(retErr) {
+			o.setOutcome(outcomeCanceled)
+			o.reporter.RunFinished(false, "run canceled by user")
+			return
+		}
 		if isIncompleteRunError(retErr) {
 			if summaryErr := o.ensureTerminalFinalSummary(defaultBranch, candidateBranch, roundSummaries); summaryErr != nil {
 				o.noteSummaryDiagnostic(summaryErr)
 			}
-			o.outcome = outcomeIncomplete
+			o.setOutcome(outcomeIncomplete)
 			o.reporter.RunFinished(false, "run ended incomplete: "+progressMessage(retErr))
 			return
 		}
@@ -664,17 +672,17 @@ func (o *Orchestrator) Run() (retErr error) {
 			switch {
 			case publishErr != nil:
 				retErr = errors.Join(retErr, publishErr)
-				o.outcome = outcomeFailed
+				o.setOutcome(outcomeFailed)
 				o.reporter.RunFinished(false, retErr.Error())
 			case published:
 				retErr = newIncompleteRunError(retErr)
 				if summaryErr := o.ensureTerminalFinalSummary(defaultBranch, candidateBranch, roundSummaries); summaryErr != nil {
 					o.noteSummaryDiagnostic(summaryErr)
 				}
-				o.outcome = outcomeIncomplete
+				o.setOutcome(outcomeIncomplete)
 				o.reporter.RunFinished(false, "run ended incomplete: "+progressMessage(retErr))
 			default:
-				o.outcome = outcomeFailed
+				o.setOutcome(outcomeFailed)
 				o.reporter.RunFinished(false, retErr.Error())
 			}
 			return
@@ -682,15 +690,15 @@ func (o *Orchestrator) Run() (retErr error) {
 		if summaryErr := o.ensureTerminalFinalSummary(defaultBranch, candidateBranch, roundSummaries); summaryErr != nil {
 			if kept := o.noteObservationalSummaryError(summaryErr); kept != nil {
 				retErr = kept
-				o.outcome = outcomeFailed
+				o.setOutcome(outcomeFailed)
 				o.reporter.RunFinished(false, retErr.Error())
 				return
 			}
 		}
-		if o.lastDelivery != nil && o.lastDelivery.Skipped {
-			o.outcome = outcomeNoChange
+		if delivery := o.LastDelivery(); delivery != nil && delivery.Skipped {
+			o.setOutcome(outcomeNoChange)
 		} else {
-			o.outcome = outcomeComplete
+			o.setOutcome(outcomeComplete)
 		}
 		if successMessage != "" {
 			o.reporter.RunFinished(true, successMessage)
@@ -868,7 +876,7 @@ func (o *Orchestrator) Run() (retErr error) {
 			Skipped:    true,
 			SkipReason: "no deliverable repository changes were produced",
 		}
-		o.lastDelivery = &delivery
+		o.setLastDelivery(&delivery)
 		if err := o.writeFinalSummary(delivery, roundSummaries); err != nil {
 			o.reporter.StageFinished(deliveryStage, nil, false, progressMessage(err))
 			return err
@@ -880,7 +888,7 @@ func (o *Orchestrator) Run() (retErr error) {
 	delivery, err := o.runDeliveryStage(defaultBranch, candidateBranch, roundSummaries, changedFiles)
 	if err != nil {
 		if isIncompleteRunError(err) && strings.TrimSpace(delivery.Mode) != "" {
-			o.lastDelivery = &delivery
+			o.setLastDelivery(&delivery)
 		}
 		if isIncompleteRunError(err) {
 			o.reporter.StageFinished(deliveryStage, nil, false, "delivery ended incomplete")
@@ -894,7 +902,7 @@ func (o *Orchestrator) Run() (retErr error) {
 		return err
 	}
 	stageMessage := fmt.Sprintf("delivery completed in `%s` mode", delivery.Mode)
-	if o.summaryDiagnostic != nil {
+	if o.SummaryDiagnostic() != nil {
 		stageMessage = "delivery published; run summary diagnostic recorded"
 	}
 	o.reporter.StageFinished(deliveryStage, nil, true, stageMessage)
@@ -903,7 +911,8 @@ func (o *Orchestrator) Run() (retErr error) {
 }
 
 func (o *Orchestrator) ensureTerminalFinalSummary(defaultBranch, candidateBranch string, summaries []string) error {
-	if o.lastDelivery == nil {
+	lastDelivery := o.LastDelivery()
+	if lastDelivery == nil {
 		return nil
 	}
 	summaryPath := filepath.Join(o.runRoot, "final-summary.md")
@@ -911,7 +920,7 @@ func (o *Orchestrator) ensureTerminalFinalSummary(defaultBranch, candidateBranch
 		if runHealthArtifactsExist(o.runRoot) {
 			return nil
 		}
-		health, healthErr := collectRunHealth(o.runRoot, o.config.RunID, o.lastDelivery.Mode)
+		health, healthErr := collectRunHealth(o.runRoot, o.config.RunID, lastDelivery.Mode)
 		if healthErr != nil {
 			return healthErr
 		}
@@ -929,7 +938,7 @@ func (o *Orchestrator) ensureTerminalFinalSummary(defaultBranch, candidateBranch
 	if len(summaries) == 0 {
 		return NewDeepReviewError("cannot write final summary: no completed round records are available")
 	}
-	return o.writeFinalSummary(*o.lastDelivery, summaries)
+	return o.writeFinalSummary(*lastDelivery, summaries)
 }
 
 func (o *Orchestrator) preflight() error {
@@ -1118,7 +1127,8 @@ func (o *Orchestrator) verifyYoloDefaultBranchPushAllowed(candidateBranch, defau
 		return err
 	}
 	if err := DryRunPushRefspec(o.managedRepoPath, o.config.GitBin, refspec); err != nil {
-		return NewDeepReviewError(
+		return wrapDeepReviewErrorCause(
+			err,
 			"yolo preflight failed: cannot push to default branch `%s`; use --mode pr or adjust branch protections/permissions",
 			defaultBranch,
 		)
@@ -1249,11 +1259,11 @@ func (o *Orchestrator) runPromptWithWatchdog(
 			return CodexRunResult{}, restarts, err
 		}
 		if attempt >= maxAttempts {
-			return CodexRunResult{}, restarts, NewDeepReviewError(
-				"%s stalled after %d attempt(s): %s",
+			return CodexRunResult{}, restarts, WrapDeepReviewError(
+				"%s stalled after %d attempt(s): %w",
 				currentRequest.label,
 				maxAttempts,
-				inactivityErr.Error(),
+				inactivityErr,
 			)
 		}
 		restarts++
@@ -1574,7 +1584,7 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 	defer func() {
 		cancelStage()
 		workers.Wait()
-		waitForActiveCommandsToExit(5 * time.Second)
+		waitForCommandsToExit(stageCtx, 5*time.Second)
 		err = errors.Join(err, removeWorktrees(o.managedRepoPath, o.config.GitBin, worktrees))
 	}()
 
@@ -1701,7 +1711,7 @@ func (o *Orchestrator) runReviewStage(round int, roundDir, candidateHead, defaul
 		case result := <-resultsCh:
 			if result.err != nil {
 				cancelStage()
-				err := NewDeepReviewError("independent review stage failed: worker-%02d error: %v", result.workerID, result.err)
+				err := WrapDeepReviewError("independent review stage failed: worker-%02d error: %w", result.workerID, result.err)
 				o.reporter.StageFinished("independent review stage", roundPtr(round), false, progressMessage(err))
 				return nil, err
 			}
@@ -2143,7 +2153,7 @@ func readRoundRecord(path string) (RoundRecord, error) {
 	}
 	var record RoundRecord
 	if err := json.Unmarshal(body, &record); err != nil {
-		return RoundRecord{}, NewDeepReviewError("invalid round record %s: %v", path, err)
+		return RoundRecord{}, WrapDeepReviewError("invalid round record %s: %w", path, err)
 	}
 	if record.Round < 1 {
 		return RoundRecord{}, NewDeepReviewError("invalid round record %s: missing positive round number", path)
@@ -2153,11 +2163,11 @@ func readRoundRecord(path string) (RoundRecord, error) {
 	}
 	statusPayload, err := json.Marshal(record.Status)
 	if err != nil {
-		return RoundRecord{}, NewDeepReviewError("invalid round record %s: %v", path, err)
+		return RoundRecord{}, WrapDeepReviewError("invalid round record %s: %w", path, err)
 	}
 	status, err := readRoundStatusFromBytes(statusPayload)
 	if err != nil {
-		return RoundRecord{}, NewDeepReviewError("invalid round record %s: %v", path, err)
+		return RoundRecord{}, WrapDeepReviewError("invalid round record %s: %w", path, err)
 	}
 	record.Status = status
 	return record, nil
@@ -2821,7 +2831,7 @@ func readPromptDeliveryResult(path string, expectedMode string) (promptDeliveryR
 	}
 	var result promptDeliveryResult
 	if err := json.Unmarshal(body, &result); err != nil {
-		return promptDeliveryResult{}, NewDeepReviewError("invalid delivery result %s: %v", path, err)
+		return promptDeliveryResult{}, WrapDeepReviewError("invalid delivery result %s: %w", path, err)
 	}
 	result.Mode = strings.TrimSpace(result.Mode)
 	result.DeliveryBranch = strings.TrimSpace(result.DeliveryBranch)
@@ -3012,7 +3022,7 @@ func (o *Orchestrator) readPullRequestMergeState(prURL string, timeout time.Dura
 	}
 	var state pullRequestMergeState
 	if err := json.Unmarshal([]byte(completed.Stdout), &state); err != nil {
-		return pullRequestMergeState{}, NewDeepReviewError("invalid gh pr view output for %s: %v", prURL, err)
+		return pullRequestMergeState{}, WrapDeepReviewError("invalid gh pr view output for %s: %w", prURL, err)
 	}
 	return state, nil
 }
@@ -3204,7 +3214,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 			}
 			delivery.Incomplete = true
 			delivery.IncompleteReason = reason
-			o.lastDelivery = &delivery
+			o.setLastDelivery(&delivery)
 			return delivery, newIncompleteRunError(NewDeepReviewError("%s", reason))
 		}
 		if err := o.validateMergeReadyPR(delivery.PRURL); err != nil {
@@ -3223,7 +3233,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 			IncompleteReason: reason,
 			Publication:      publicationNotAttempted,
 		}
-		o.lastDelivery = &delivery
+		o.setLastDelivery(&delivery)
 		return delivery, newIncompleteRunError(NewDeepReviewError("%s", reason))
 	}
 
@@ -3246,7 +3256,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 		CommitsURL:    commitsURL,
 		Publication:   publicationPushed,
 	}
-	o.lastDelivery = &delivery
+	o.setLastDelivery(&delivery)
 	return delivery, nil
 }
 
@@ -3272,7 +3282,7 @@ func (o *Orchestrator) deliverPR(defaultBranch, candidateBranch string, summarie
 		IncompleteReason: strings.TrimSpace(opts.incompleteReason),
 		Publication:      publicationPushed,
 	}
-	o.lastDelivery = &partialDelivery
+	o.setLastDelivery(&partialDelivery)
 
 	prTitle := basePRTitleFromChanges(changedFiles)
 	if opts.incomplete {
@@ -3344,7 +3354,7 @@ func (o *Orchestrator) deliverPR(defaultBranch, candidateBranch string, summarie
 		IncompleteReason: strings.TrimSpace(opts.incompleteReason),
 		Publication:      publicationPRCreated,
 	}
-	o.lastDelivery = &delivery
+	o.setLastDelivery(&delivery)
 	return delivery, nil
 }
 
@@ -3446,7 +3456,7 @@ func (o *Orchestrator) tryPublishIncompleteDraftPR(defaultBranch, candidateBranc
 		o.reporter.StageFinished("delivery", nil, false, "incomplete draft PR delivery failed: "+progressMessage(err))
 		return false, err
 	}
-	o.lastDelivery = &delivery
+	o.setLastDelivery(&delivery)
 	if err := o.writeFinalSummary(delivery, summaries); err != nil {
 		o.noteSummaryDiagnostic(err)
 	}

@@ -637,7 +637,7 @@ func runReviewCommand(args []string) int {
 			return 0
 		}
 		if isInterruptError(err) || interruptCount.Load() > 0 {
-			printFailureArtifactSummary(os.Stderr, nil, ReviewConfig{})
+			printFailureArtifactSummaryWithOutcome(os.Stderr, nil, ReviewConfig{}, outcomeCanceled)
 			fmt.Fprintln(os.Stderr, "deepreview: run canceled by user; cleanup completed")
 			return 130
 		}
@@ -685,6 +685,9 @@ func runReviewCommand(args []string) int {
 		return 1
 	}
 	orchestrator.commandCtx = runCtx
+	if parsed.Config.RetainRawLogs {
+		_, _ = fmt.Fprintln(os.Stderr, retainRawLogsNotice)
+	}
 
 	if enableTUI {
 		err = RunTUIWithWorker(state, termWidth, termHeight, requestCancel, func() error { return orchestrator.Run() })
@@ -1107,9 +1110,15 @@ func shouldPrintFailureArtifactSummary(err error) bool {
 	return err != nil
 }
 
+const retainRawLogsNotice = "deepreview: retaining raw Codex logs for this run. These files can contain source, credentials, and prompts. Delete this run's directory under runs/ when you no longer need them."
+
 func reportCanceledRun(orchestrator *Orchestrator, config ReviewConfig, runRoot, gitBin string) {
-	cleanupErr := cleanupInterruptedRunArtifacts(runRoot, gitBin)
-	printFailureArtifactSummary(os.Stderr, orchestrator, config)
+	ctx := currentRunCommandContext()
+	if orchestrator != nil {
+		ctx = orchestrator.commandContext()
+	}
+	cleanupErr := cleanupInterruptedRunArtifactsWithContext(ctx, runRoot, gitBin)
+	printFailureArtifactSummaryWithOutcome(os.Stderr, orchestrator, config, outcomeCanceled)
 	if cleanupErr != nil {
 		fmt.Fprintf(os.Stderr, "deepreview: cleanup incomplete: %s\n", cleanupErr)
 		return
@@ -1118,15 +1127,29 @@ func reportCanceledRun(orchestrator *Orchestrator, config ReviewConfig, runRoot,
 }
 
 func cleanupInterruptedRunArtifacts(runRoot, gitBin string) error {
+	return cleanupInterruptedRunArtifactsWithContext(currentRunCommandContext(), runRoot, gitBin)
+}
+
+func cleanupInterruptedRunArtifactsWithContext(ctx context.Context, runRoot, gitBin string) error {
 	if strings.TrimSpace(runRoot) == "" {
 		return nil
 	}
 	if strings.TrimSpace(gitBin) == "" {
 		gitBin = "git"
 	}
-	_ = mkdirPrivate(runRoot)
-	waitForActiveCommandsToExit(15 * time.Second)
-	deadline := time.Now().Add(worktreeCleanupBudget)
+	waitForCommandsToExit(ctx, 15*time.Second)
+	info, err := os.Stat(runRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), worktreeCleanupBudget)
+	defer cancel()
 	var lastErr error
 	for {
 		var cleanupErr error
@@ -1138,7 +1161,7 @@ func cleanupInterruptedRunArtifacts(runRoot, gitBin string) error {
 				}
 				continue
 			}
-			if err := RemoveWorktree(repoPath, gitBin, path); err != nil {
+			if err := removeWorktreeWithContext(cleanupCtx, repoPath, gitBin, path); err != nil {
 				cleanupErr = errors.Join(cleanupErr, err)
 			}
 		}
@@ -1151,11 +1174,23 @@ func cleanupInterruptedRunArtifacts(runRoot, gitBin string) error {
 		} else {
 			lastErr = NewDeepReviewError("worktree cleanup left residual paths: %s", strings.Join(remaining, ", "))
 		}
-		if time.Now().After(deadline) {
+		if !waitForCleanupRetry(cleanupCtx) {
 			return lastErr
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func isManagedWorktreeDir(root, path string) bool {
+	base := filepath.Base(path)
+	if base == "worktree" {
+		return true
+	}
+	if strings.HasPrefix(base, "push-range-policy-") && filepath.Base(filepath.Dir(path)) == "tmp" {
+		if filepath.Clean(filepath.Dir(filepath.Dir(path))) == filepath.Clean(root) {
+			return true
+		}
+	}
+	return false
 }
 
 func worktreeDirsUnder(root string) []string {
@@ -1164,7 +1199,7 @@ func worktreeDirsUnder(root string) []string {
 		if err != nil || path == root {
 			return nil
 		}
-		if entry.IsDir() && filepath.Base(path) == "worktree" {
+		if entry.IsDir() && isManagedWorktreeDir(root, path) {
 			paths = append(paths, path)
 			return filepath.SkipDir
 		}
@@ -1211,8 +1246,16 @@ func removeEmptyWorktreeDir(runRoot, path string) (bool, error) {
 }
 
 func printFailureArtifactSummary(out io.Writer, orchestrator *Orchestrator, config ReviewConfig) {
+	printFailureArtifactSummaryWithOutcome(out, orchestrator, config, outcomeFailed)
+}
+
+func printFailureArtifactSummaryWithOutcome(out io.Writer, orchestrator *Orchestrator, config ReviewConfig, outcome string) {
 	if out == nil {
 		return
+	}
+	outcome = strings.TrimSpace(outcome)
+	if outcome == "" {
+		outcome = outcomeFailed
 	}
 	runRoot := ""
 	repoSlug := strings.TrimSpace(config.Repo)
@@ -1232,7 +1275,7 @@ func printFailureArtifactSummary(out io.Writer, orchestrator *Orchestrator, conf
 	reviewSnapshot := readCompletionReviewSnapshot(runRoot)
 
 	_, _ = fmt.Fprintln(out, "deepreview failure summary:")
-	_, _ = fmt.Fprintf(out, "outcome: %s\n", outcomeFailed)
+	_, _ = fmt.Fprintf(out, "outcome: %s\n", outcome)
 	if strings.TrimSpace(config.RunID) != "" {
 		_, _ = fmt.Fprintf(out, "run: `%s`\n", config.RunID)
 	}
@@ -1307,6 +1350,9 @@ func printCompletionSummary(orchestrator *Orchestrator, config ReviewConfig) {
 		_, _ = fmt.Fprintf(os.Stdout, "run artifacts: %s\n", runRoot)
 		_, _ = fmt.Fprintf(os.Stdout, "final summary: %s\n", finalSummaryPath)
 		_, _ = fmt.Fprintf(os.Stdout, "run health: %s\n", runHealthPath)
+		if config.RetainRawLogs {
+			_, _ = fmt.Fprintln(os.Stdout, "raw codex logs: retained (delete this run's directory under runs/ when no longer needed)")
+		}
 	}
 
 	label := "completed"

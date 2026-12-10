@@ -305,6 +305,12 @@ func removeFailedWorktreeAdd(repoPath, gitBin, worktreePath string) error {
 // gitdir is inside that repository's .git/worktrees directory and points
 // back at the same path. A missing directory still prunes the registration.
 func RemoveWorktree(repoPath, gitBin, worktreePath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), worktreeCleanupBudget)
+	defer cancel()
+	return removeWorktreeWithContext(ctx, repoPath, gitBin, worktreePath)
+}
+
+func removeWorktreeWithContext(ctx context.Context, repoPath, gitBin, worktreePath string) error {
 	repoPath = filepath.Clean(repoPath)
 	worktreePath = filepath.Clean(worktreePath)
 	if err := refuseUnsafeCleanupPath(repoPath, worktreePath); err != nil {
@@ -314,8 +320,6 @@ func RemoveWorktree(repoPath, gitBin, worktreePath string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), worktreeCleanupBudget)
-	defer cancel()
 	return removeLinkedWorktree(ctx, repoPath, gitDir, gitBin, worktreePath)
 }
 
@@ -381,7 +385,7 @@ func removeLinkedWorktree(ctx context.Context, repoPath, gitDir, gitBin, worktre
 func cleanupFailure(worktreePath string, lastErr, ctxErr error) error {
 	residual := NewDeepReviewError("worktree cleanup failed for %s", worktreePath)
 	if ctxErr != nil {
-		residual = NewDeepReviewError("worktree cleanup timed out for %s", worktreePath)
+		residual = wrapDeepReviewErrorCause(ctxErr, "worktree cleanup timed out for %s", worktreePath)
 	}
 	return errors.Join(residual, lastErr)
 }
@@ -1046,7 +1050,7 @@ func PublicationRefspec(gitBin, commitSHA, branch string) (string, error) {
 	}
 	ref := "refs/heads/" + branch
 	if _, err := RunCommand([]string{gitBin, "check-ref-format", ref}, "", "", true, 0); err != nil {
-		return "", NewDeepReviewError("publication branch is not a valid ref")
+		return "", wrapDeepReviewErrorCause(err, "publication branch is not a valid ref")
 	}
 	return sha + ":" + ref, nil
 }
@@ -1081,7 +1085,7 @@ func remoteBranchSHA(repoPath, gitBin, branch string) (string, error) {
 	ref := "refs/heads/" + branch
 	completed, err := RunCommand([]string{gitBin, "-C", repoPath, "ls-remote", "--exit-code", "--", "origin", ref}, "", "", true, 0)
 	if err != nil {
-		return "", NewDeepReviewError("publication could not confirm remote ref %s", ref)
+		return "", wrapDeepReviewErrorCause(err, "publication could not confirm remote ref %s", ref)
 	}
 	for _, line := range strings.Split(completed.Stdout, "\n") {
 		fields := strings.Fields(line)

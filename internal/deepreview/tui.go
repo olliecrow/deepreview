@@ -61,7 +61,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		return m, tea.ClearScreen
+		return m, nil
 	case tea.KeyMsg:
 		if m.done {
 			return m, tea.Quit
@@ -596,9 +596,14 @@ func RunTUIWithWorker(state *SharedProgressState, initialWidth, initialHeight in
 	workerDone := make(chan struct{})
 	var workerErr error
 	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				workerErr = NewDeepReviewError("TUI worker panicked: %v", recovered)
+			}
+			close(workerDone)
+			doneCh <- workerErr
+		}()
 		workerErr = worker()
-		close(workerDone)
-		doneCh <- workerErr
 	}()
 
 	finalModel, runErr := runTUIProgram(

@@ -81,6 +81,32 @@ func (s *processSession) unregister(cmd *exec.Cmd) {
 	s.mu.Unlock()
 }
 
+func (s *processSession) activeCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	count := len(s.pids)
+	s.mu.Unlock()
+	return count
+}
+
+func (s *processSession) waitForExit(timeout time.Duration) {
+	if s == nil || timeout <= 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if s.activeCount() == 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func (s *processSession) terminateProcesses() {
 	if s == nil {
 		return
@@ -94,16 +120,7 @@ func (s *processSession) terminateProcesses() {
 	for _, pid := range pids {
 		terminateActiveProcessByPID(pid)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		s.mu.Lock()
-		activeCount := len(s.pids)
-		s.mu.Unlock()
-		if activeCount == 0 {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	s.waitForExit(3 * time.Second)
 }
 
 var (
@@ -136,9 +153,6 @@ func currentRunCommandContext() context.Context {
 }
 
 func RunCommand(command []string, cwd string, input string, check bool, timeout time.Duration) (CompletedProcess, error) {
-	if timeout <= 0 {
-		timeout = defaultCommandTimeout
-	}
 	return RunCommandContextWithCallbacks(currentRunCommandContext(), command, cwd, input, check, timeout, nil)
 }
 
@@ -188,6 +202,9 @@ func runCommandInvocation(
 	ctx := parent
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = defaultCommandTimeout
 	}
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -248,7 +265,7 @@ func runCommandInvocation(
 		Stderr:     stderrWriter.String(),
 		ReturnCode: code,
 	}
-	if stdoutWriter.overflowed || stderrWriter.overflowed {
+	if stdoutWriter.Overflowed() || stderrWriter.Overflowed() {
 		return CompletedProcess{ReturnCode: code}, NewDeepReviewError("command output exceeds %d bytes: %s", maxRetainedCommandOutput, command[0])
 	}
 	if ctx.Err() != nil {
@@ -274,6 +291,7 @@ func runCommandInvocation(
 }
 
 type streamCaptureWriter struct {
+	mu         sync.Mutex
 	retainFull bool
 	buffer     *bytes.Buffer
 	tail       *tailBuffer
@@ -296,31 +314,49 @@ func (w *streamCaptureWriter) Write(p []byte) (int, error) {
 	if w == nil {
 		return len(p), nil
 	}
+	var triggerOverflow func()
+	var onChunk func([]byte)
+	w.mu.Lock()
 	if w.retainFull {
 		switch {
 		case w.overflowed || w.buffer == nil:
 		case w.buffer.Len()+len(p) > maxRetainedCommandOutput:
 			w.overflowed = true
 			w.buffer = nil
-			if w.onOverflow != nil {
-				w.onOverflow()
-			}
+			triggerOverflow = w.onOverflow
 		default:
 			_, _ = w.buffer.Write(p)
 		}
 	} else if w.tail != nil {
 		w.tail.Write(p)
 	}
-	if len(p) > 0 && w.onChunk != nil {
-		w.onChunk(p)
+	onChunk = w.onChunk
+	w.mu.Unlock()
+	if triggerOverflow != nil {
+		triggerOverflow()
+	}
+	if len(p) > 0 && onChunk != nil {
+		onChunk(p)
 	}
 	return len(p), nil
+}
+
+func (w *streamCaptureWriter) Overflowed() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	overflowed := w.overflowed
+	w.mu.Unlock()
+	return overflowed
 }
 
 func (w *streamCaptureWriter) String() string {
 	if w == nil {
 		return ""
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.retainFull && w.buffer != nil {
 		return w.buffer.String()
 	}
@@ -331,22 +367,46 @@ func (w *streamCaptureWriter) String() string {
 }
 
 type tailBuffer struct {
-	max int
-	buf []byte
+	mu   sync.Mutex
+	max  int
+	buf  []byte
+	head int
+	size int
 }
 
 func (t *tailBuffer) Write(p []byte) {
-	if t == nil || t.max <= 0 || len(p) == 0 {
+	if t == nil || len(p) == 0 {
 		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.max <= 0 {
+		return
+	}
+	if t.buf == nil {
+		t.buf = make([]byte, t.max)
 	}
 	if len(p) >= t.max {
-		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
+		copy(t.buf, p[len(p)-t.max:])
+		t.head = 0
+		t.size = t.max
 		return
 	}
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > t.max {
-		overflow := len(t.buf) - t.max
-		t.buf = append([]byte(nil), t.buf[overflow:]...)
+	writePos := (t.head + t.size) % t.max
+	first := len(p)
+	if space := t.max - writePos; first > space {
+		first = space
+	}
+	copy(t.buf[writePos:], p[:first])
+	if rem := len(p) - first; rem > 0 {
+		copy(t.buf[0:], p[first:])
+	}
+	if t.size+len(p) > t.max {
+		overflow := (t.size + len(p)) - t.max
+		t.head = (t.head + overflow) % t.max
+		t.size = t.max
+	} else {
+		t.size += len(p)
 	}
 }
 
@@ -354,7 +414,21 @@ func (t *tailBuffer) String() string {
 	if t == nil {
 		return ""
 	}
-	return string(t.buf)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.size == 0 || len(t.buf) == 0 {
+		return ""
+	}
+	out := make([]byte, t.size)
+	first := t.size
+	if tail := t.max - t.head; first > tail {
+		first = tail
+	}
+	copy(out, t.buf[t.head:t.head+first])
+	if rem := t.size - first; rem > 0 {
+		copy(out[first:], t.buf[:rem])
+	}
+	return string(out)
 }
 
 func registerActiveCommand(cmd *exec.Cmd) {
@@ -390,16 +464,32 @@ func terminateActiveCommands() {
 	waitForActiveCommandsToExit(3 * time.Second)
 }
 
+func globalActiveCommandCount() int {
+	activeCommandMu.Lock()
+	count := len(activeCommandPIDs)
+	activeCommandMu.Unlock()
+	return count
+}
+
 func waitForActiveCommandsToExit(timeout time.Duration) {
+	waitForCommandsToExit(nil, timeout)
+}
+
+func waitForCommandsToExit(ctx context.Context, timeout time.Duration) {
 	if timeout <= 0 {
 		return
 	}
+	session := processSessionFromContext(ctx)
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		activeCommandMu.Lock()
-		activeCount := len(activeCommandPIDs)
-		activeCommandMu.Unlock()
+	for {
+		activeCount := globalActiveCommandCount()
+		if session != nil {
+			activeCount += session.activeCount()
+		}
 		if activeCount == 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)

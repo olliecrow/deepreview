@@ -3,6 +3,7 @@ package deepreview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1937,5 +1938,155 @@ func TestPublicationEndpointRejectsExtraOrRewrittenDestinations(t *testing.T) {
 		if err := orchestrator.confirmPreparedPublication(); err != nil {
 			t.Fatalf("%s: restored endpoint should match: %v", tc.name, err)
 		}
+	}
+}
+
+func TestWrapDeepReviewErrorPreservesCanceledErrors(t *testing.T) {
+	cmdErr := &CommandExecutionError{
+		Message:  "command canceled: codex",
+		Code:     130,
+		Canceled: true,
+	}
+	wrapped := WrapDeepReviewError("independent review stage failed: worker-01 error: %w", cmdErr)
+	if !errors.Is(wrapped, ErrDeepReview) {
+		t.Fatalf("expected wrapped error to match ErrDeepReview")
+	}
+	var gotCmd *CommandExecutionError
+	if !errors.As(wrapped, &gotCmd) || !gotCmd.Canceled {
+		t.Fatalf("expected wrapped error to unwrap to canceled CommandExecutionError, got %v", wrapped)
+	}
+	if !isInterruptError(wrapped) {
+		t.Fatalf("expected wrapped error to satisfy isInterruptError")
+	}
+
+	wrappedCtx := WrapDeepReviewError("query failed: %w", context.Canceled)
+	if !errors.Is(wrappedCtx, context.Canceled) || !errors.Is(wrappedCtx, ErrDeepReview) || !isInterruptError(wrappedCtx) {
+		t.Fatalf("expected wrapped context.Canceled to preserve ErrDeepReview and interrupt classification")
+	}
+
+	hiddenCause := wrapDeepReviewErrorCause(cmdErr, "publication remote URL is unavailable")
+	if hiddenCause.Error() != "publication remote URL is unavailable" {
+		t.Fatalf("unexpected message: %q", hiddenCause.Error())
+	}
+	if !isInterruptError(hiddenCause) || !errors.Is(hiddenCause, ErrDeepReview) {
+		t.Fatalf("expected cause-only wrapper to preserve interrupt classification and ErrDeepReview")
+	}
+}
+
+func TestOrchestratorRunInterruptSkipsDraftPRAndSetsCanceledOutcome(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitPath)+string(os.PathListSeparator)+"/bin")
+	t.Setenv(envRequireMulticodex, "")
+
+	td := t.TempDir()
+	remote := filepath.Join(td, "origin.git")
+	runGitTest(t, td, "init", "--bare", remote)
+
+	work := filepath.Join(td, "work")
+	runGitTest(t, td, "clone", remote, work)
+	runGitTest(t, td, "-C", work, "config", "user.name", "Test User")
+	runGitTest(t, td, "-C", work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, td, "-C", work, "add", "README.md")
+	runGitTest(t, td, "-C", work, "commit", "-m", "initial")
+	runGitTest(t, td, "-C", work, "branch", "-M", "main")
+	runGitTest(t, td, "-C", work, "push", "-u", "origin", "main")
+	runGitTest(t, td, "-C", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	startedFile := filepath.Join(td, "codex.started")
+	ghCalledFile := filepath.Join(td, "gh.called")
+	fakeCodex := filepath.Join(td, "fake-codex.sh")
+	fakeGH := filepath.Join(td, "fake-gh.sh")
+	writeShellScript(t, fakeCodex, "#!/bin/sh\nset -eu\nprintf 'started\\n' > "+shellSingleQuote(startedFile)+"\nexec sleep 30\n")
+	writeShellScript(t, fakeGH, "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> "+shellSingleQuote(ghCalledFile)+"\nexit 0\n")
+
+	workspace := filepath.Join(td, "workspace")
+	state := NewSharedProgressState()
+	reporter := NewTUIProgressReporter(state)
+	cfg := ReviewConfig{
+		Repo:               work,
+		SourceBranch:       "main",
+		Concurrency:        1,
+		MaxRounds:          1,
+		Mode:               ModeYolo,
+		WorkspaceRoot:      workspace,
+		RunID:              "20260323T120000Z-cancel",
+		CodexBin:           fakeCodex,
+		GitBin:             "git",
+		GhBin:              fakeGH,
+		CodexTimeout:       30 * time.Second,
+		ReviewInactivity:   30 * time.Second,
+		ReviewActivityPoll: 100 * time.Millisecond,
+		ReviewMaxRestarts:  0,
+		TrustRepo:          true,
+		CommitIdentity:     CommitIdentity{Name: "Test User", Email: "test@example.com"},
+	}
+	orchestrator, err := NewOrchestrator(cfg, reporter)
+	if err != nil {
+		t.Fatalf("NewOrchestrator failed: %v", err)
+	}
+	// Force GitHub PR mode so draft PR publication would trigger if not skipped on cancel.
+	orchestrator.config.Mode = ModePR
+	orchestrator.repoIdentity = RepoIdentity{
+		SourceType:  RepoSourceGitHub,
+		Owner:       "owner",
+		Name:        "repo",
+		CloneSource: remote,
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	session := newProcessSession()
+	runCtx = contextWithProcessSession(runCtx, session)
+	orchestrator.commandCtx = runCtx
+
+	done := make(chan error, 1)
+	go func() {
+		done <- orchestrator.Run()
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case earlyErr := <-done:
+			t.Fatalf("orchestrator exited before codex started: %v", earlyErr)
+		default:
+		}
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, err := os.Stat(startedFile); err != nil {
+		cancelRun()
+		t.Fatalf("fake codex never started: %v", err)
+	}
+
+	cancelRun()
+	session.terminateProcesses()
+
+	runErr := <-done
+	if !isInterruptError(runErr) {
+		t.Fatalf("expected interrupt error from Run, got %v", runErr)
+	}
+	if code := reviewExitCode(runErr, false); code != 130 {
+		t.Fatalf("expected exit code 130, got %d", code)
+	}
+	if got := orchestrator.Outcome(); got != outcomeCanceled {
+		t.Fatalf("expected outcome %q, got %q", outcomeCanceled, got)
+	}
+	if orchestrator.LastDelivery() != nil {
+		t.Fatalf("expected no delivery on cancel, got %+v", orchestrator.LastDelivery())
+	}
+	if _, err := os.Stat(ghCalledFile); !os.IsNotExist(err) {
+		t.Fatalf("expected gh not to be called for draft PR on cancel, err=%v", err)
+	}
+	snap := state.Snapshot()
+	if snap.Success == nil || *snap.Success || snap.FinalMessage != "run canceled by user" {
+		t.Fatalf("expected canceled RunFinished summary, got success=%v message=%q", snap.Success, snap.FinalMessage)
 	}
 }

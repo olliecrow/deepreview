@@ -1,6 +1,7 @@
 package deepreview
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -241,11 +242,11 @@ func TestTUIViewRespectsWidthInCompactLayout(t *testing.T) {
 	}
 }
 
-func TestTUIWindowResizeRequestsClearScreen(t *testing.T) {
+func TestTUIWindowResizeUpdatesDimensionsWithoutClearScreen(t *testing.T) {
 	model := newTUIModel(NewSharedProgressState(), make(chan error), nil, 0, 0)
 	updated, cmd := model.Update(tea.WindowSizeMsg{Width: 88, Height: 25})
-	if cmd == nil {
-		t.Fatalf("expected clear-screen command on resize")
+	if cmd != nil {
+		t.Fatalf("did not expect clear-screen command on resize")
 	}
 	next := updated.(tuiModel)
 	if next.width != 88 || next.height != 25 {
@@ -318,8 +319,8 @@ func TestTUIViewShowsCurrentRoundOnSmallAndLargeViewports(t *testing.T) {
 
 	for _, size := range [][2]int{{120, 40}, {80, 16}, {52, 10}, {40, 24}} {
 		updated, cmd := model.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
-		if cmd == nil {
-			t.Fatalf("expected clear-screen command on resize to %dx%d", size[0], size[1])
+		if cmd != nil {
+			t.Fatalf("did not expect clear-screen command on resize to %dx%d", size[0], size[1])
 		}
 		model = updated.(tuiModel)
 		view := ansi.Strip(model.View())
@@ -932,4 +933,60 @@ func terminalRowsForLine(line string, termWidth int) int {
 	}
 	width := lipgloss.Width(line)
 	return 1 + (width / termWidth)
+}
+
+func TestRunTUIWithWorkerRecoversPanic(t *testing.T) {
+	previousRun := runTUIProgram
+	t.Cleanup(func() { runTUIProgram = previousRun })
+
+	runTUIProgram = func(model tea.Model, _ ...tea.ProgramOption) (tea.Model, error) {
+		m := model.(tuiModel)
+		msg := waitWorkerCmd(m.doneCh)()
+		updated, _ := m.Update(msg)
+		return updated, nil
+	}
+
+	err := RunTUIWithWorker(NewSharedProgressState(), 80, 24, nil, func() error {
+		panic("boom in worker")
+	})
+	if err == nil {
+		t.Fatal("expected recovered panic error, got nil")
+	}
+	if !strings.Contains(err.Error(), "TUI worker panicked: boom in worker") {
+		t.Fatalf("unexpected panic error: %v", err)
+	}
+}
+
+func TestRunTUIWithWorkerCtrlCReturnsInterruptExitCode(t *testing.T) {
+	previousRun := runTUIProgram
+	t.Cleanup(func() { runTUIProgram = previousRun })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runTUIProgram = func(model tea.Model, _ ...tea.ProgramOption) (tea.Model, error) {
+		m := model.(tuiModel)
+		updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		m = updated.(tuiModel)
+		if cmd != nil {
+			cmd()
+		}
+		msg := waitWorkerCmd(m.doneCh)()
+		updated, _ = m.Update(msg)
+		return updated, nil
+	}
+
+	err := RunTUIWithWorker(NewSharedProgressState(), 80, 24, cancel, func() error {
+		<-ctx.Done()
+		return WrapDeepReviewError("independent review stage failed: worker-01 error: %w", &CommandExecutionError{
+			Message:  "command canceled: codex",
+			Code:     130,
+			Canceled: true,
+		})
+	})
+	if !isInterruptError(err) {
+		t.Fatalf("expected wrapped interrupt error, got %v", err)
+	}
+	if code := reviewExitCode(err, false); code != 130 {
+		t.Fatalf("expected exit code 130, got %d", code)
+	}
 }
