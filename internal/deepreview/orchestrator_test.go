@@ -2243,3 +2243,118 @@ func TestReadPromptDeliveryResultRejectsUnknownFields(t *testing.T) {
 		t.Fatal("expected unknown field in delivery-result.json to be rejected")
 	}
 }
+
+func TestAcquireRunLockReclaimsZeroByteLockImmediately(t *testing.T) {
+	td := t.TempDir()
+	o := Orchestrator{
+		workspaceRoot: td,
+		repoIdentity:  RepoIdentity{SourceType: RepoSourceGitHub, Owner: "example", Name: "repo"},
+		config:        ReviewConfig{RunID: "run-fresh", SourceBranch: "feature/a"},
+	}
+	lockPath := o.runLockFilePath()
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Create a brand-new 0-byte lock file; it must not wedge the branch for 12h.
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.acquireRunLock(); err != nil {
+		t.Fatalf("expected 0-byte lock to be reclaimed immediately, got: %v", err)
+	}
+	defer o.releaseRunLock()
+
+	assertPerm(t, lockPath, privateFileMode)
+	payload, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read reclaimed lock: %v", err)
+	}
+	var record runLockRecord
+	if err := json.Unmarshal(payload, &record); err != nil {
+		t.Fatalf("parse reclaimed lock: %v", err)
+	}
+	if record.RunID != "run-fresh" {
+		t.Fatalf("expected run-fresh, got %q", record.RunID)
+	}
+}
+
+func TestReleaseRunLockVerifiesRunIDAndInode(t *testing.T) {
+	td := t.TempDir()
+	first := Orchestrator{
+		workspaceRoot: td,
+		repoIdentity:  RepoIdentity{SourceType: RepoSourceGitHub, Owner: "example", Name: "repo"},
+		config:        ReviewConfig{RunID: "run-1", SourceBranch: "feature/a"},
+	}
+	if err := first.acquireRunLock(); err != nil {
+		t.Fatalf("first acquireRunLock failed: %v", err)
+	}
+	lockPath := first.runLockFilePath()
+
+	// Simulate another run replacing the lock file (new inode + new RunID).
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	second := Orchestrator{
+		workspaceRoot: td,
+		repoIdentity:  RepoIdentity{SourceType: RepoSourceGitHub, Owner: "example", Name: "repo"},
+		config:        ReviewConfig{RunID: "run-2", SourceBranch: "feature/a"},
+	}
+	if err := second.acquireRunLock(); err != nil {
+		t.Fatalf("second acquireRunLock failed: %v", err)
+	}
+	defer second.releaseRunLock()
+
+	// First release must NOT remove second's lock.
+	first.releaseRunLock()
+	payload, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("first.releaseRunLock removed another run's lock: %v", err)
+	}
+	var record runLockRecord
+	if err := json.Unmarshal(payload, &record); err != nil {
+		t.Fatalf("parse surviving lock: %v", err)
+	}
+	if record.RunID != "run-2" {
+		t.Fatalf("expected run-2 lock to survive, got %q", record.RunID)
+	}
+
+	// Second release must remove its own lock cleanly.
+	second.releaseRunLock()
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected second.releaseRunLock to remove its own lock, err=%v", err)
+	}
+}
+
+func TestNamespaceSegmentsCanonicalizesGitHubSlugCase(t *testing.T) {
+	upper := RepoIdentity{SourceType: RepoSourceGitHub, Owner: "ExampleOrg", Name: "MyRepo"}
+	lower := RepoIdentity{SourceType: RepoSourceGitHub, Owner: "exampleorg", Name: "myrepo"}
+
+	uSegs := upper.NamespaceSegments()
+	lSegs := lower.NamespaceSegments()
+	if strings.Join(uSegs, "/") != strings.Join(lSegs, "/") {
+		t.Fatalf("expected case-normalized namespace segments to match: upper=%v lower=%v", uSegs, lSegs)
+	}
+	if strings.Join(uSegs, "/") != "github/exampleorg/myrepo" {
+		t.Fatalf("unexpected segments: %v", uSegs)
+	}
+
+	td := t.TempDir()
+	first := Orchestrator{
+		workspaceRoot: td,
+		repoIdentity:  upper,
+		config:        ReviewConfig{RunID: "run-upper", SourceBranch: "feature/case"},
+	}
+	second := Orchestrator{
+		workspaceRoot: td,
+		repoIdentity:  lower,
+		config:        ReviewConfig{RunID: "run-lower", SourceBranch: "feature/case"},
+	}
+	if err := first.acquireRunLock(); err != nil {
+		t.Fatalf("first acquireRunLock failed: %v", err)
+	}
+	defer first.releaseRunLock()
+	if err := second.acquireRunLock(); err == nil {
+		second.releaseRunLock()
+		t.Fatal("expected Org/Repo and org/repo to share the same run lock")
+	}
+}

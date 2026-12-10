@@ -89,8 +89,8 @@ func (r RepoIdentity) NamespaceSegments() []string {
 	}
 	return []string{
 		string(RepoSourceGitHub),
-		SanitizeSegment(r.Owner),
-		SanitizeSegment(r.Name),
+		strings.ToLower(SanitizeSegment(r.Owner)),
+		strings.ToLower(SanitizeSegment(r.Name)),
 	}
 }
 
