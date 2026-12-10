@@ -66,7 +66,7 @@ fi
 
 # gitleaks does not count a commit that only removes lines, so the floor is
 # the number of commits that add at least one line.
-diff_opts=(--text --no-ext-diff --no-textconv --diff-merges=first-parent)
+diff_opts=(--text --no-ext-diff --no-textconv --no-relative --diff-merges=first-parent)
 commits_with_added_lines="$(
   git --no-pager log --root --format='format:commit %H' --numstat --no-renames \
     "${diff_opts[@]}" "$range" |

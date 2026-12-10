@@ -27,10 +27,12 @@ known_token_regex='(^|[^A-Za-z0-9_-])((ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|git
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
-# Drop NUL bytes and replace other non-text bytes, so rg and grep never treat
-# the input as binary and skip it. Line numbers are unchanged.
+# Map carriage returns to spaces and replace NUL and other non-text bytes with
+# '?', so rg and grep never treat input as binary, token boundaries survive NUL
+# bytes, and CRLF/CR never breaks credential assignments. Line numbers stay
+# unchanged.
 normalize_bytes() {
-  LC_ALL=C tr -d '\000' <"$1" | LC_ALL=C tr -c '\11\12\40-\176' '?' >"$2"
+  LC_ALL=C tr '\15' ' ' <"$1" | LC_ALL=C tr -c '\11\12\40-\176' '?' >"$2"
 }
 
 collect_findings() {

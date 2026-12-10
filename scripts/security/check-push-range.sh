@@ -65,7 +65,7 @@ printf '%s\n' "$commit_list" |
     --format='%H%n%s%n%b%n' >"$commit_msg_file" || die "unable to read commit messages"
 
 printf '%s\n' "$commit_list" |
-  git --no-pager -c core.quotePath=false diff-tree --stdin --root -r \
+  git --no-pager -c core.quotePath=false diff-tree --stdin --root -r --no-relative \
     --diff-merges=first-parent --no-renames --no-commit-id --name-only >"$paths_file" ||
   die "unable to list changed paths"
 
@@ -75,11 +75,15 @@ added_files=()
 while IFS= read -r commit; do
   out="${patch_dir}/${commit}.txt"
   git --no-pager log -1 --root --diff-merges=first-parent --no-renames --no-notes \
-    --format= --patch --text --no-color --unified=0 --no-ext-diff --no-textconv "$commit" >"${out}.patch" ||
+    --format= --patch --text --no-color --unified=0 --no-ext-diff --no-textconv \
+    --no-relative --word-diff=none --output-indicator-new=+ --output-indicator-old=- \
+    "--output-indicator-context= " "$commit" >"${out}.patch" ||
     die "unable to read the patch for ${commit}"
-  awk '/^diff / { in_hunk = 0; next }
-       /^@@ / { in_hunk = 1; next }
-       in_hunk && /^\+/ { print substr($0, 2) }' "${out}.patch" >"$out"
+  LC_ALL=C tr '\000' '?' <"${out}.patch" |
+    awk '/^diff / { in_hunk = 0; next }
+         /^@@ / { in_hunk = 1; next }
+         in_hunk && /^\+/ { print substr($0, 2) }' >"$out" ||
+    die "unable to extract added lines for ${commit}"
   rm -- "${out}.patch"
   added_files+=("$out")
 done <<<"$commit_list"

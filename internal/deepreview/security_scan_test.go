@@ -27,6 +27,9 @@ func TestCheckPushRangeRejectsHiddenAddedContent(t *testing.T) {
 		"trailing NUL": func(t *testing.T, repo string) {
 			commitFile(t, repo, "blob.txt", "path "+secret+"\n\x00", "add blob")
 		},
+		"mid-line NUL": func(t *testing.T, repo string) {
+			commitFile(t, repo, "mid-nul.txt", "prefix\x00"+secret+"\n", "add mid-line nul")
+		},
 		"-diff attribute": func(t *testing.T, repo string) {
 			commitFile(t, repo, ".gitattributes", "*.txt -diff\n", "mark text as binary")
 			commitFile(t, repo, "hidden.txt", "path "+secret+"\n", "add hidden")
@@ -106,6 +109,47 @@ func TestCheckPushRangeAllowsDeletionOnlyRange(t *testing.T) {
 	if code, out := pushRangeExit(t, repo, base, "HEAD"); code != 0 {
 		t.Fatalf("deletion-only range failed, exit=%d\n%s", code, out)
 	}
+}
+
+func TestCheckPushRangeRejectsMidLineNulTokenAndDiffConfigOverrides(t *testing.T) {
+	t.Run("mid-line NUL before token", func(t *testing.T) {
+		repo := initSecurityScriptRepo(t)
+		base := commitFile(t, repo, "README.md", "seed\n", "seed")
+		token := "gh" + "p_" + strings.Repeat("Ab3", 12)
+		commitFile(t, repo, "tok.txt", "prefix\x00"+token+"\n", "add nul-prefixed token")
+		code, out := pushRangeExit(t, repo, base, "HEAD")
+		if code == 0 || !strings.Contains(out, "known-token") {
+			t.Fatalf("expected known-token block, exit=%d\n%s", code, out)
+		}
+		if strings.Contains(out, token) {
+			t.Fatal("block printed the matched token")
+		}
+	})
+
+	t.Run("diff config overrides from subdirectory", func(t *testing.T) {
+		repo := initSecurityScriptRepo(t)
+		commitFile(t, repo, "sub/keep.txt", "keep\n", "seed subdir")
+		base := commitFile(t, repo, "top.txt", "clean\n", "seed top")
+		secret := fixtureHomePath("alice") + "/notes"
+		commitFile(t, repo, "top.txt", "path "+secret+"\n", "add secret at repo root")
+
+		runCmd(t, repo, nil, "git", "config", "diff.relative", "true")
+		runCmd(t, repo, nil, "git", "config", "diff.wordDiff", "plain")
+		runCmd(t, repo, nil, "git", "config", "diff.outputIndicator.new", ">")
+		runCmd(t, repo, nil, "git", "config", "diff.outputIndicator.old", "<")
+		runCmd(t, repo, nil, "git", "config", "diff.outputIndicator.context", ".")
+
+		subDir := filepath.Join(repo, "sub")
+		script := filepath.Join(repo, "scripts", "security", "check-push-range.sh")
+		env := []string{"PRE_COMMIT_FROM_REF=" + base, "PRE_COMMIT_TO_REF=HEAD", "PRE_COMMIT_REMOTE_NAME="}
+		code, out := runScriptExit(t, subDir, env, script)
+		if code == 0 || !strings.Contains(out, "local-path") {
+			t.Fatalf("expected local-path block despite diff config overrides, exit=%d\n%s", code, out)
+		}
+		if strings.Contains(out, secret) {
+			t.Fatal("block printed the matched value")
+		}
+	})
 }
 
 func TestResolveScanRangeFallsBackToReviewedBase(t *testing.T) {
@@ -242,5 +286,26 @@ func TestGitleaksRangeRejectsSilentGitleaksFailures(t *testing.T) {
 		if code, out := gitleaksRangeExit(t, repo, env, base, head); code != 2 {
 			t.Fatalf("%s: want exit 2, got %d\n%s", name, code, out)
 		}
+	}
+}
+
+func TestGitleaksRangeIgnoresDiffRelativeConfig(t *testing.T) {
+	requireGitleaks(t)
+	repo := initGitleaksRepo(t)
+	commitFile(t, repo, "sub/keep.txt", "keep\n", "seed subdir")
+	base := commitFile(t, repo, "top.txt", "clean\n", "seed top")
+	secret := fixtureHomePath("alice") + "/notes"
+	head := commitFile(t, repo, "top.txt", "path "+secret+"\n", "add secret at repo root")
+
+	runCmd(t, repo, nil, "git", "config", "diff.relative", "true")
+
+	subDir := filepath.Join(repo, "sub")
+	script := filepath.Join(repo, "scripts", "security", "gitleaks-range.sh")
+	code, out := runScriptExit(t, subDir, nil, script, "--from", base, "--to", head)
+	if code != 1 {
+		t.Fatalf("diff.relative=true from subdir: want leak exit 1, got %d\n%s", code, out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatal("gitleaks output was not redacted")
 	}
 }
