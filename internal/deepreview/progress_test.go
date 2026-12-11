@@ -43,3 +43,35 @@ func TestStageProgressCreatesStageWhenMissing(t *testing.T) {
 		t.Fatalf("unexpected stage message %q", stage.Message)
 	}
 }
+
+func TestOptionalRoundPtrAndTUIProgressReporterTreatNonPositiveRoundAsGlobal(t *testing.T) {
+	if got := optionalRoundPtr(0); got != nil {
+		t.Fatalf("expected optionalRoundPtr(0) to be nil, got %d", *got)
+	}
+	if got := optionalRoundPtr(-3); got != nil {
+		t.Fatalf("expected optionalRoundPtr(-3) to be nil, got %d", *got)
+	}
+	if got := optionalRoundPtr(2); got == nil || *got != 2 {
+		t.Fatalf("expected optionalRoundPtr(2) to equal 2, got %v", got)
+	}
+
+	state := NewSharedProgressState()
+	reporter := NewTUIProgressReporter(state)
+	reporter.SetMaxRounds(4)
+
+	zero := 0
+	negative := -1
+	reporter.StageStarted("delivery", nil, "validating delivery inputs")
+	reporter.StageProgress("delivery", "heartbeat update", &zero)
+	reporter.StageProgress("delivery", "restart update", &negative)
+	reporter.StageFinished("delivery", nil, true, "PR created")
+
+	snapshot := state.Snapshot()
+	if len(snapshot.Stages) != 1 {
+		t.Fatalf("expected a single delivery stage row, got %d: %+v", len(snapshot.Stages), snapshot.Stages)
+	}
+	stage := snapshot.Stages[0]
+	if stage.Name != "delivery" || stage.RoundNumber != nil || stage.Status != "done" || stage.Message != "PR created" {
+		t.Fatalf("unexpected delivery stage state: %+v", stage)
+	}
+}

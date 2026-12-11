@@ -3216,3 +3216,272 @@ func TestOrchestratorRunInProcessCancelBeforeAndDuringReviewUnderRace(t *testing
 		}
 	})
 }
+
+type recordingProgressReporter struct {
+	mu           sync.Mutex
+	delegate     ProgressReporter
+	stageEvents  []recordedStageEvent
+	hasNonNilBad bool
+}
+
+type recordedStageEvent struct {
+	kind        string
+	stageName   string
+	message     string
+	roundNumber *int
+}
+
+func (r *recordingProgressReporter) SetMaxRounds(maxRounds int) {
+	if aware, ok := r.delegate.(MaxRoundsAwareProgressReporter); ok {
+		aware.SetMaxRounds(maxRounds)
+	}
+}
+
+func (r *recordingProgressReporter) RecordInactivityRestart() {
+	if aware, ok := r.delegate.(InactivityRestartAwareProgressReporter); ok {
+		aware.RecordInactivityRestart()
+	}
+}
+
+func (r *recordingProgressReporter) RunStarted(runID, repo, sourceBranch, mode, runRoot string) {
+	r.delegate.RunStarted(runID, repo, sourceBranch, mode, runRoot)
+}
+
+func (r *recordingProgressReporter) StageStarted(stageName string, roundNumber *int, message string) {
+	r.record("start", stageName, message, roundNumber)
+	r.delegate.StageStarted(stageName, roundNumber, message)
+}
+
+func (r *recordingProgressReporter) StageProgress(stageName, message string, roundNumber *int) {
+	r.record("progress", stageName, message, roundNumber)
+	r.delegate.StageProgress(stageName, message, roundNumber)
+}
+
+func (r *recordingProgressReporter) StageFinished(stageName string, roundNumber *int, success bool, message string) {
+	r.record("finish", stageName, message, roundNumber)
+	r.delegate.StageFinished(stageName, roundNumber, success, message)
+}
+
+func (r *recordingProgressReporter) RunFinished(success bool, message string) {
+	r.delegate.RunFinished(success, message)
+}
+
+func (r *recordingProgressReporter) record(kind, stageName, message string, roundNumber *int) {
+	var copied *int
+	bad := false
+	if roundNumber != nil {
+		v := *roundNumber
+		copied = &v
+		if v <= 0 {
+			bad = true
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if bad {
+		r.hasNonNilBad = true
+	}
+	r.stageEvents = append(r.stageEvents, recordedStageEvent{
+		kind:        kind,
+		stageName:   stageName,
+		message:     message,
+		roundNumber: copied,
+	})
+}
+
+func TestRunPromptWithHeartbeatDeliveryRoundZeroUsesGlobalInTextAndTUI(t *testing.T) {
+	prevHeartbeat := stageHeartbeatInterval
+	stageHeartbeatInterval = 50 * time.Millisecond
+	t.Cleanup(func() {
+		stageHeartbeatInterval = prevHeartbeat
+	})
+
+	runCase := func(t *testing.T, delegate ProgressReporter) *recordingProgressReporter {
+		t.Helper()
+		td := t.TempDir()
+		repo := filepath.Join(td, "repo")
+		initCommittedRepo(t, repo)
+
+		marker := filepath.Join(td, "attempt-1.marker")
+		script := "#!/bin/sh\nset -eu\ncat >/dev/null\nif [ ! -f " + shellSingleQuote(marker) + " ]; then\n  printf '1\\n' > " + shellSingleQuote(marker) + "\n  exec /bin/sleep 10\nfi\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-delivery\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'\n"
+		runner, logPrefix := fakeCodexRunner(t, script)
+		runner.Timeout = 10 * time.Second
+
+		recorder := &recordingProgressReporter{delegate: delegate}
+		o := &Orchestrator{
+			config: ReviewConfig{
+				GitBin:             "git",
+				MaxRounds:          3,
+				ReviewInactivity:   350 * time.Millisecond,
+				ReviewActivityPoll: 40 * time.Millisecond,
+				ReviewMaxRestarts:  1,
+			},
+			codexRunner: runner,
+			reporter:    recorder,
+		}
+		recorder.SetMaxRounds(3)
+		recorder.StageStarted("independent review stage", roundPtr(1), "reviewing")
+		recorder.StageFinished("independent review stage", roundPtr(1), true, "done")
+		recorder.StageStarted("execute stage", roundPtr(1), "executing")
+		recorder.StageFinished("execute stage", roundPtr(1), true, "stop")
+		recorder.StageStarted("delivery", nil, "validating delivery inputs and publishing results")
+
+		result, err := o.runPromptWithHeartbeat(
+			repo,
+			"delivery prompt",
+			nil,
+			true,
+			logPrefix,
+			nil,
+			0,
+			"delivery / merge-ready publish",
+			"running codex delivery workflow",
+			"delivery",
+			"getting branch and PR into merge-ready state",
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("runPromptWithHeartbeat failed: %v", err)
+		}
+		if result.ThreadID != "thread-delivery" {
+			t.Fatalf("expected thread-delivery, got %q", result.ThreadID)
+		}
+		recorder.StageFinished("delivery", nil, true, "PR created")
+
+		if recorder.hasNonNilBad {
+			t.Fatalf("expected round<=0 to report nil roundNumber, got events: %+v", recorder.stageEvents)
+		}
+		sawHeartbeat := false
+		sawRestart := false
+		for _, ev := range recorder.stageEvents {
+			if ev.stageName == "delivery" && strings.Contains(ev.message, "getting branch and PR into merge-ready state (elapsed ") {
+				sawHeartbeat = true
+				if ev.roundNumber != nil {
+					t.Fatalf("expected nil roundNumber on delivery heartbeat, got %d", *ev.roundNumber)
+				}
+			}
+			if ev.stageName == "delivery" && strings.Contains(ev.message, "restarting attempt 2/2") {
+				sawRestart = true
+				if ev.roundNumber != nil {
+					t.Fatalf("expected nil roundNumber on delivery restart, got %d", *ev.roundNumber)
+				}
+			}
+		}
+		if !sawHeartbeat {
+			t.Fatalf("expected at least one delivery heartbeat event, got %+v", recorder.stageEvents)
+		}
+		if !sawRestart {
+			t.Fatalf("expected a delivery restart event, got %+v", recorder.stageEvents)
+		}
+		return recorder
+	}
+
+	t.Run("text_reporter", func(t *testing.T) {
+		var buf strings.Builder
+		reporter := NewTextProgressReporter(&buf)
+		runCase(t, reporter)
+
+		output := buf.String()
+		if strings.Contains(output, "round=0/3") || strings.Contains(output, "round=0 ") {
+			t.Fatalf("expected delivery heartbeats/restarts to emit global instead of round=0, got:\n%s", output)
+		}
+		for _, want := range []string{
+			"[stage-progress] global delivery / merge-ready publish | running codex delivery workflow (elapsed ",
+			"[stage-progress] global delivery | getting branch and PR into merge-ready state (elapsed ",
+			"[stage-progress] global delivery / merge-ready publish | delivery / merge-ready publish inactive for ",
+			"[stage-progress] global delivery | delivery / merge-ready publish inactive for ",
+		} {
+			if !strings.Contains(output, want) {
+				t.Fatalf("expected text log to contain %q, got:\n%s", want, output)
+			}
+		}
+	})
+
+	t.Run("tui_reporter", func(t *testing.T) {
+		state := NewSharedProgressState()
+		reporter := NewTUIProgressReporter(state)
+		runCase(t, reporter)
+
+		snapshot := state.Snapshot()
+		deliveryCount := 0
+		for _, stage := range snapshot.Stages {
+			if stage.Name == "delivery" {
+				deliveryCount++
+				if stage.RoundNumber != nil {
+					t.Fatalf("expected nil RoundNumber for delivery stage, got %d", *stage.RoundNumber)
+				}
+				if stage.Status != "done" {
+					t.Fatalf("expected delivery stage status done, got %q", stage.Status)
+				}
+			}
+			if stage.RoundNumber != nil && *stage.RoundNumber <= 0 {
+				t.Fatalf("unexpected non-positive round number on stage %q: %d", stage.Name, *stage.RoundNumber)
+			}
+		}
+		if deliveryCount != 1 {
+			t.Fatalf("expected exactly 1 delivery stage row (no duplicate), got %d: %+v", deliveryCount, snapshot.Stages)
+		}
+		if got := currentRoundLabel(snapshot); got != "1/3" {
+			t.Fatalf("expected TUI round header to remain 1/3, got %q", got)
+		}
+	})
+}
+
+func TestRenderDeliveryPromptPreservesLocalRoundSummaryPaths(t *testing.T) {
+	t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+	homeRoot := filepath.Join(string(os.PathSeparator)+"home", "tester", "deepreview", "runs", "run-1")
+	homeSummary := filepath.Join(homeRoot, "round-01", "round-summary.md")
+	usersSummary := filepath.Join(string(os.PathSeparator)+"Users", "tester", "deepreview", "runs", "run-1", "round-02", "round-summary.md")
+	worktreePath := filepath.Join(homeRoot, "delivery", "worktree")
+	resultPath := filepath.Join(worktreePath, ".deepreview", "artifacts", "delivery-result.json")
+
+	o := &Orchestrator{
+		config: ReviewConfig{
+			SourceBranch: "feature/test",
+			Mode:         ModePR,
+			RunID:        "run-1",
+		},
+		repoIdentity: RepoIdentity{
+			SourceType: RepoSourceGitHub,
+			Owner:      "example-org",
+			Name:       "example-repo",
+		},
+		runRoot: homeRoot,
+	}
+
+	rendered, err := o.renderDeliveryPrompt(
+		"main",
+		"deepreview/candidate/feature-test/run-1",
+		worktreePath,
+		resultPath,
+		[]string{homeSummary, usersSummary},
+		[]string{"internal/deepreview/delivery.go"},
+	)
+	if err != nil {
+		t.Fatalf("renderDeliveryPrompt failed: %v", err)
+	}
+
+	wantHome := "- `" + filepath.ToSlash(homeSummary) + "`"
+	wantUsers := "- `" + filepath.ToSlash(usersSummary) + "`"
+	if !strings.Contains(rendered, wantHome) {
+		t.Fatalf("expected rendered delivery prompt to preserve home summary path %q, got:\n%s", wantHome, rendered)
+	}
+	if !strings.Contains(rendered, wantUsers) {
+		t.Fatalf("expected rendered delivery prompt to preserve users summary path %q, got:\n%s", wantUsers, rendered)
+	}
+	if strings.Contains(rendered, "[redacted-path]") {
+		t.Fatalf("did not expect [redacted-path] in local delivery prompt, got:\n%s", rendered)
+	}
+
+	if got := localPathBulletList(nil); got != "none" {
+		t.Fatalf("expected empty localPathBulletList to return none, got %q", got)
+	}
+
+	publicList := markdownBulletList([]string{homeSummary, usersSummary})
+	if strings.Contains(publicList, filepath.ToSlash(homeSummary)) || strings.Contains(publicList, filepath.ToSlash(usersSummary)) {
+		t.Fatalf("expected markdownBulletList to redact local paths for public text, got:\n%s", publicList)
+	}
+	if strings.Count(publicList, "- `[redacted-path]`") != 2 {
+		t.Fatalf("expected markdownBulletList to redact both local paths, got:\n%s", publicList)
+	}
+}

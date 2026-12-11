@@ -181,14 +181,27 @@ func roundPtr(round int) *int {
 	return &v
 }
 
-func copyRoundPtr(roundNumber *int) *int {
-	if roundNumber == nil {
+func optionalRoundPtr(round int) *int {
+	if round <= 0 {
+		return nil
+	}
+	return roundPtr(round)
+}
+
+func normalizeRoundPtr(roundNumber *int) *int {
+	if roundNumber == nil || *roundNumber <= 0 {
 		return nil
 	}
 	return roundPtr(*roundNumber)
 }
 
+func copyRoundPtr(roundNumber *int) *int {
+	return normalizeRoundPtr(roundNumber)
+}
+
 func roundEqual(a, b *int) bool {
+	a = normalizeRoundPtr(a)
+	b = normalizeRoundPtr(b)
 	if a == nil && b == nil {
 		return true
 	}

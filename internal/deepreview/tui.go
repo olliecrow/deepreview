@@ -149,7 +149,7 @@ func latestActivity(snapshot ProgressSnapshot) stageActivity {
 	}
 }
 func stageRound(roundNumber *int) string {
-	if roundNumber == nil {
+	if roundNumber == nil || *roundNumber <= 0 {
 		return "-"
 	}
 	return fmt.Sprintf("%d", *roundNumber)
@@ -391,10 +391,7 @@ func (m tuiModel) View() string {
 		subtleStyle.Render(fit(sep, tableInner)),
 	}
 	for idx, row := range rows {
-		roundLabel := "-"
-		if row.RoundNumber != nil {
-			roundLabel = fmt.Sprintf("%d", *row.RoundNumber)
-		}
+		roundLabel := stageRound(row.RoundNumber)
 		stageName := normalizeDisplayText(row.Name)
 		statusRaw := normalizeDisplayText(row.Status)
 		message := normalizeDisplayText(row.Message)

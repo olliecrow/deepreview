@@ -39,14 +39,16 @@ type promptDeliveryResult struct {
 }
 
 const (
-	stageHeartbeatInterval   = 15 * time.Second
 	mergeReadyPRPollInterval = 1 * time.Second
 	ghCommandTimeout         = 2 * time.Minute
 )
 
-// mergeReadyPRValidationWindow bounds the whole mergeability wait, including
-// each gh pr view call.
-var mergeReadyPRValidationWindow = 30 * time.Second
+var (
+	stageHeartbeatInterval = 15 * time.Second
+	// mergeReadyPRValidationWindow bounds the whole mergeability wait, including
+	// each gh pr view call.
+	mergeReadyPRValidationWindow = 30 * time.Second
+)
 
 type pullRequestMergeState struct {
 	URL              string `json:"url"`
@@ -346,6 +348,27 @@ func mergeReadyPRStateIsPending(state pullRequestMergeState) bool {
 		return false
 	}
 }
+func (o *Orchestrator) renderDeliveryPrompt(defaultBranch, candidateBranch, deliveryWorktree, resultWorktreePath string, summaries, changedFiles []string) (string, error) {
+	templateText, err := o.readPromptFile("delivery/01-deliver.md")
+	if err != nil {
+		return "", err
+	}
+	variables := map[string]string{
+		"REPO_SLUG":           o.repoIdentity.Slug(),
+		"SOURCE_BRANCH":       o.config.SourceBranch,
+		"DEFAULT_BRANCH":      defaultBranch,
+		"CANDIDATE_BRANCH":    candidateBranch,
+		"DELIVERY_BRANCH":     o.deliveryBranchName(),
+		"MODE":                o.config.Mode,
+		"RUN_ID":              o.config.RunID,
+		"WORKTREE_PATH":       filepath.ToSlash(deliveryWorktree),
+		"RUN_ROOT":            filepath.ToSlash(o.runRoot),
+		"ROUND_SUMMARY_PATHS": localPathBulletList(summaries),
+		"CHANGED_FILES":       markdownBulletList(changedFiles),
+		"OUTPUT_RESULT_PATH":  filepath.ToSlash(resultWorktreePath),
+	}
+	return RenderTemplate(templateText, variables)
+}
 func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, summaries, changedFiles []string) (_ DeliveryResult, err error) {
 	candidateHead, err := RevParse(o.managedRepoPath, o.config.GitBin, candidateBranch)
 	if err != nil {
@@ -367,11 +390,6 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 		return DeliveryResult{}, err
 	}
 
-	templateText, err := o.readPromptFile("delivery/01-deliver.md")
-	if err != nil {
-		return DeliveryResult{}, err
-	}
-
 	deliveryArtifactsDir := filepath.Join(deliveryWorktree, ".deepreview", "artifacts")
 	if err := mkdirAllFromRoot(deliveryWorktree, filepath.Join(".deepreview", "artifacts")); err != nil {
 		return DeliveryResult{}, err
@@ -379,21 +397,7 @@ func (o *Orchestrator) runDeliveryStage(defaultBranch, candidateBranch string, s
 	resultWorktreePath := filepath.Join(deliveryArtifactsDir, "delivery-result.json")
 	resultPath := filepath.Join(deliveryDir, "delivery-result.json")
 
-	variables := map[string]string{
-		"REPO_SLUG":           o.repoIdentity.Slug(),
-		"SOURCE_BRANCH":       o.config.SourceBranch,
-		"DEFAULT_BRANCH":      defaultBranch,
-		"CANDIDATE_BRANCH":    candidateBranch,
-		"DELIVERY_BRANCH":     o.deliveryBranchName(),
-		"MODE":                o.config.Mode,
-		"RUN_ID":              o.config.RunID,
-		"WORKTREE_PATH":       filepath.ToSlash(deliveryWorktree),
-		"RUN_ROOT":            filepath.ToSlash(o.runRoot),
-		"ROUND_SUMMARY_PATHS": markdownBulletList(summaries),
-		"CHANGED_FILES":       markdownBulletList(changedFiles),
-		"OUTPUT_RESULT_PATH":  filepath.ToSlash(resultWorktreePath),
-	}
-	prompt, err := RenderTemplate(templateText, variables)
+	prompt, err := o.renderDeliveryPrompt(defaultBranch, candidateBranch, deliveryWorktree, resultWorktreePath, summaries, changedFiles)
 	if err != nil {
 		return DeliveryResult{}, err
 	}

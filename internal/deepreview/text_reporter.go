@@ -94,7 +94,7 @@ func formatRound(roundNumber *int) string {
 }
 
 func formatRoundWithMax(roundNumber *int, maxRounds int) string {
-	if roundNumber == nil {
+	if roundNumber == nil || *roundNumber <= 0 {
 		return "global"
 	}
 	if maxRounds > 0 {

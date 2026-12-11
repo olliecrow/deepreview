@@ -895,3 +895,20 @@ func markdownBulletList(items []string) string {
 	}
 	return strings.Join(lines, "\n")
 }
+func localPathBulletList(paths []string) string {
+	if len(paths) == 0 {
+		return "none"
+	}
+	lines := make([]string, 0, len(paths))
+	for _, path := range paths {
+		trimmed := strings.TrimSpace(path)
+		if trimmed == "" {
+			continue
+		}
+		lines = append(lines, "- `"+filepath.ToSlash(trimmed)+"`")
+	}
+	if len(lines) == 0 {
+		return "none"
+	}
+	return strings.Join(lines, "\n")
+}

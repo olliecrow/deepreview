@@ -65,3 +65,36 @@ func TestTextProgressReporterIncludesRoundBudgetWhenConfigured(t *testing.T) {
 		t.Fatalf("expected round=1 without budget when maxRounds=0, got:\n%s", buf.String())
 	}
 }
+
+func TestTextProgressReporterTreatsNonPositiveRoundAsGlobal(t *testing.T) {
+	var buf bytes.Buffer
+	reporter := NewTextProgressReporter(&buf)
+	reporter.SetMaxRounds(5)
+
+	zero := 0
+	negative := -2
+	reporter.StageStarted("delivery", nil, "validating delivery inputs")
+	reporter.StageProgress("delivery", "heartbeat", &zero)
+	reporter.StageProgress("delivery / merge-ready publish", "restarting", &negative)
+	reporter.StageFinished("delivery", &zero, true, "done")
+
+	output := buf.String()
+	for _, want := range []string{
+		"[stage-start] global delivery | validating delivery inputs",
+		"[stage-progress] global delivery | heartbeat",
+		"[stage-progress] global delivery / merge-ready publish | restarting",
+		"[stage-ok] global delivery | done",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected output to contain %q, got:\n%s", want, output)
+		}
+	}
+	for _, forbidden := range []string{"round=0", "round=-2"} {
+		if strings.Contains(output, forbidden) {
+			t.Fatalf("did not expect %q in output, got:\n%s", forbidden, output)
+		}
+	}
+	if !strings.Contains(output, "elapsed=") {
+		t.Fatalf("expected StageFinished(&zero) to match StageStarted(nil) elapsed tracking, got:\n%s", output)
+	}
+}

@@ -357,10 +357,7 @@ func latestStageLine(snapshot ProgressSnapshot) string {
 		return "none"
 	}
 	latest := snapshot.Stages[len(snapshot.Stages)-1]
-	round := "-"
-	if latest.RoundNumber != nil {
-		round = fmt.Sprintf("%d", *latest.RoundNumber)
-	}
+	round := stageRound(latest.RoundNumber)
 	return fmt.Sprintf("round %s / %s / %s", round, normalizeDisplayText(latest.Name), normalizeDisplayText(latest.Status))
 }
 func renderCompactRow(row StageSnapshot, width int) string {
@@ -499,14 +496,14 @@ func currentRoundLabel(snapshot ProgressSnapshot) string {
 	var round *int
 	for i := len(snapshot.Stages) - 1; i >= 0; i-- {
 		row := snapshot.Stages[i]
-		if row.Status == "running" && row.RoundNumber != nil {
+		if row.Status == "running" && row.RoundNumber != nil && *row.RoundNumber > 0 {
 			round = row.RoundNumber
 			break
 		}
 	}
 	if round == nil {
 		for i := len(snapshot.Stages) - 1; i >= 0; i-- {
-			if snapshot.Stages[i].RoundNumber != nil {
+			if snapshot.Stages[i].RoundNumber != nil && *snapshot.Stages[i].RoundNumber > 0 {
 				round = snapshot.Stages[i].RoundNumber
 				break
 			}

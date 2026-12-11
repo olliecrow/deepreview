@@ -386,7 +386,7 @@ func (o *Orchestrator) runPromptWithHeartbeat(
 					}
 					message = fmt.Sprintf("%s | inactivity timeout in %s", message, remaining.Round(time.Second))
 				}
-				o.reporter.StageProgress(stageName, message, roundPtr(round))
+				o.reporter.StageProgress(stageName, message, optionalRoundPtr(round))
 				if parentStageName != "" {
 					parentMessage := fmt.Sprintf("%s (elapsed %s)", parentStageBaseMessage, elapsed.Round(time.Second))
 					if policy.inactivity > 0 {
@@ -396,7 +396,7 @@ func (o *Orchestrator) runPromptWithHeartbeat(
 						}
 						parentMessage = fmt.Sprintf("%s | inactivity timeout in %s", parentMessage, remaining.Round(time.Second))
 					}
-					o.reporter.StageProgress(parentStageName, parentMessage, roundPtr(round))
+					o.reporter.StageProgress(parentStageName, parentMessage, optionalRoundPtr(round))
 				}
 			},
 			onBeforeRetry: onBeforeRetry,
@@ -408,9 +408,9 @@ func (o *Orchestrator) runPromptWithHeartbeat(
 					nextAttempt,
 					maxAttempts,
 				)
-				o.reporter.StageProgress(stageName, msg, roundPtr(round))
+				o.reporter.StageProgress(stageName, msg, optionalRoundPtr(round))
 				if parentStageName != "" {
-					o.reporter.StageProgress(parentStageName, msg, roundPtr(round))
+					o.reporter.StageProgress(parentStageName, msg, optionalRoundPtr(round))
 				}
 			},
 		},

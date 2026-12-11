@@ -1014,3 +1014,61 @@ func TestTUIShowsRestartsWarningChipOnlyWhenPositive(t *testing.T) {
 		t.Fatalf("expected RESTARTS 2 chip when inactivityRestarts == 2, got:\n%s", plainAfter)
 	}
 }
+
+func TestTUIDeliveryHeartbeatAndRestartPreserveSingleDeliveryRowAndRoundHeader(t *testing.T) {
+	state := NewSharedProgressState()
+	reporter := NewTUIProgressReporter(state)
+	reporter.SetMaxRounds(3)
+	reporter.RunStarted("run-delivery", "owner/repo", "feature/x", ModePR, "/tmp/run")
+
+	reporter.StageStarted("prepare", nil, "syncing")
+	reporter.StageFinished("prepare", nil, true, "ready")
+	reporter.StageStarted("independent review stage", roundPtr(1), "reviewing")
+	reporter.StageFinished("independent review stage", roundPtr(1), true, "done")
+	reporter.StageStarted("execute stage", roundPtr(1), "executing")
+	reporter.StageFinished("execute stage", roundPtr(1), true, "stop")
+	reporter.StageStarted("delivery", nil, "validating delivery inputs and publishing results")
+
+	// Simulate heartbeat and restart updates reported with round=0 / optionalRoundPtr(0).
+	zero := 0
+	reporter.StageProgress("delivery / merge-ready publish", "running codex delivery workflow (elapsed 15s)", optionalRoundPtr(0))
+	reporter.StageProgress("delivery", "getting branch and PR into merge-ready state (elapsed 15s)", optionalRoundPtr(0))
+	reporter.StageProgress("delivery", "delivery / merge-ready publish inactive for 2s; restarting attempt 2/2", &zero)
+
+	snapshot := state.Snapshot()
+	deliveryRows := 0
+	var deliveryMessage string
+	for _, stage := range snapshot.Stages {
+		if stage.Name == "delivery" {
+			deliveryRows++
+			deliveryMessage = stage.Message
+			if stage.RoundNumber != nil {
+				t.Fatalf("expected delivery stage RoundNumber to be nil, got %d", *stage.RoundNumber)
+			}
+			if stage.Status != "running" {
+				t.Fatalf("expected delivery stage to remain running, got %q", stage.Status)
+			}
+		}
+		if stage.RoundNumber != nil && *stage.RoundNumber <= 0 {
+			t.Fatalf("unexpected non-positive round number on stage %q: %d", stage.Name, *stage.RoundNumber)
+		}
+	}
+	if deliveryRows != 1 {
+		t.Fatalf("expected exactly 1 delivery stage row, got %d (%+v)", deliveryRows, snapshot.Stages)
+	}
+	if !strings.Contains(deliveryMessage, "restarting attempt 2/2") {
+		t.Fatalf("expected delivery stage message to be updated in place, got %q", deliveryMessage)
+	}
+
+	model := newTUIModel(state, make(chan error, 1), nil, 120, 30)
+	plain := ansi.Strip(model.View())
+	if strings.Contains(plain, "round 0/3") || strings.Contains(plain, "round 0 ") || strings.Contains(plain, "r0 /") {
+		t.Fatalf("did not expect round 0 in TUI view, got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "round 1/3") {
+		t.Fatalf("expected TUI header to stay at round 1/3 during delivery, got:\n%s", plain)
+	}
+	if !strings.Contains(plain, "delivery / merge-ready publish inactive for 2s") {
+		t.Fatalf("expected updated delivery message in TUI view, got:\n%s", plain)
+	}
+}
