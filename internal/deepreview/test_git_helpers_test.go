@@ -6,12 +6,70 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+)
+
+var (
+	cachedFakeBinsOnce sync.Once
+	cachedFakeBinsDir  string
+	cachedFakeCodexBin string
+	cachedFakeGHBin    string
+	cachedFakeBinsErr  error
 )
 
 func TestMain(m *testing.M) {
 	_ = os.Unsetenv(deepreviewCallerCWDEnv)
-	os.Exit(m.Run())
+	code := m.Run()
+	if cachedFakeBinsDir != "" {
+		_ = os.RemoveAll(cachedFakeBinsDir)
+	}
+	os.Exit(code)
+}
+
+func cachedFakeBinaries(t *testing.T) (fakeCodex, fakeGH, binDir string) {
+	t.Helper()
+	cachedFakeBinsOnce.Do(func() {
+		root, err := filepath.Abs(filepath.Join("..", ".."))
+		if err != nil {
+			cachedFakeBinsErr = err
+			return
+		}
+		dir, err := os.MkdirTemp("", "deepreview-cached-fakes-")
+		if err != nil {
+			cachedFakeBinsErr = err
+			return
+		}
+		codexPath := filepath.Join(dir, "fake-codex")
+		ghPath := filepath.Join(dir, "fake-gh")
+		for _, build := range []struct {
+			out string
+			pkg string
+		}{
+			{out: codexPath, pkg: "./cmd/fake-codex"},
+			{out: ghPath, pkg: "./cmd/fake-gh"},
+		} {
+			cmd := exec.Command("go", "build", "-o", build.out, build.pkg)
+			cmd.Dir = root
+			if out, err := cmd.CombinedOutput(); err != nil {
+				_ = os.RemoveAll(dir)
+				cachedFakeBinsErr = fmt.Errorf("go build %s failed: %v\n%s", build.pkg, err, string(out))
+				return
+			}
+		}
+		if err := os.Symlink(codexPath, filepath.Join(dir, "multicodex")); err != nil {
+			_ = os.RemoveAll(dir)
+			cachedFakeBinsErr = err
+			return
+		}
+		cachedFakeBinsDir = dir
+		cachedFakeCodexBin = codexPath
+		cachedFakeGHBin = ghPath
+	})
+	if cachedFakeBinsErr != nil {
+		t.Fatalf("build cached fake binaries: %v", cachedFakeBinsErr)
+	}
+	return cachedFakeCodexBin, cachedFakeGHBin, cachedFakeBinsDir
 }
 
 func runGitCommand(t *testing.T, cwd string, args ...string) string {

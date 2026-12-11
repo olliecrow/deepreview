@@ -20,7 +20,7 @@ Give you a reliable review loop that finds issues, applies fixes safely, and del
 3. Each independent review worker must complete and write its review markdown report; deepreview monitors all Codex workers for activity and restarts stalled workers with bounded retries to avoid pipeline stalls.
 4. The execute stage runs two prompts in one Codex thread: first triage/plan, which investigates proposed changes one by one and accepts only high-confidence material work, then implement/verify/finalize/commit.
 5. Canonical round artifacts and logs are kept under `~/deepreview/runs/<run-id>/`; Codex stages prompt outputs inside the active worktree first, and deepreview copies the canonical artifacts back into the run directory.
-6. Each completed run also writes a canonical run-health summary under `~/deepreview/runs/<run-id>/run-health.{md,json}` so operators can inspect artifact coverage and stderr noise without replaying raw logs.
+6. Each completed run also writes a canonical run-health summary under `~/deepreview/runs/<run-id>/run-health.{md,json}` (and includes `## run health` in `final-summary.md`) so operators can inspect artifact coverage, inactivity restarts, and stderr noise without replaying raw logs.
 7. If execute says `continue`, or if execute changed the repository, deepreview runs another review round.
 8. If execute says `stop` and made no repository changes, the review loop ends without a redundant confirmation round.
 9. In `pr` mode (default), it runs one fresh Codex delivery stage to confirm merge-ready local state without mutating tracked repository content or history. deepreview then validates every outgoing commit and either opens one pull request back into your source branch or fails before publication.
@@ -33,7 +33,7 @@ Give you a reliable review loop that finds issues, applies fixes safely, and del
 ## Requirements
 
 - supported host operating systems: macOS and Linux
-- Go 1.27.3 for development builds
+- Go 1.27.5 for development builds
 - `git`
 - `codex`
 - `gh` for default pull request mode
@@ -172,6 +172,9 @@ mode: pr
 [ok] codex launcher
 [ok] gh auth status
 [ok] remote source branch reachable
+[ok] local source branch ready for review
+[ok] git commit identity - approved for public delivery
+[ok] repo+branch run lock - no active run
 
 doctor result: PASS
 ```
@@ -183,6 +186,9 @@ deepreview dry-run
 repo: owner/repo
 source branch: feature/login
 mode: pr
+codex launcher: multicodex
+inactivity timeout: 5m0s
+max restarts: 1
 
 planned order:
 1. preflight checks
@@ -247,7 +253,8 @@ Common options.
 - `--max-rounds <n>` from 1 to 100, default 5
 - `--mode <pr|yolo>`
 - `--yolo`
-- `--no-tui` (disable full-screen terminal user interface)
+- `--no-tui` (`review` only: disable full-screen terminal user interface)
+- `--retain-raw-logs` (`review` only: retain raw Codex stdout/stderr logs in the run directory)
 
 ## Delivery conventions
 

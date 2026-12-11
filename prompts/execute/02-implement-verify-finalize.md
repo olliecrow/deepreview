@@ -4,6 +4,7 @@ This is prompt 2 of 2. On the normal path it follows prompt 1 in the same Codex 
 
 ## Inputs
 - Approved triage: `{{ROUND_TRIAGE_PATH}}`
+- Approved triage decision: `{{ROUND_TRIAGE_JSON_PATH}}`
 - Approved plan: `{{ROUND_PLAN_PATH}}`
 - Verification output path: `{{ROUND_VERIFICATION_PATH}}`
 - Round status output path: `{{ROUND_STATUS_PATH}}`

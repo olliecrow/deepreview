@@ -37,8 +37,9 @@ exit 130 canceled
 
 ## CLI command surface
 - `deepreview review` runs the full multi-round orchestration workflow.
-- `deepreview doctor` runs non-mutating preflight checks and exits with pass/fail status.
-- `deepreview dry-run` prints resolved run context and planned stage order without running Codex, mutating git state, or creating a run directory.
+- `deepreview doctor` runs non-mutating preflight checks (tools, launcher/auth, prompts, remote/local branch readiness, public-delivery commit identity, and read-only repo+branch run lock inspection) and exits with pass/fail status.
+- `deepreview dry-run` prints resolved run context (including Codex launcher and watchdog settings) and planned stage order without running Codex, mutating git state, or creating a run directory.
+- `doctor` and `dry-run` parse command-specific flag sets and reject review-only flags (`--no-tui`, `--retain-raw-logs`).
 - `review` requires `--trust-repo` before it runs repository instructions, tests, hooks, filters, or policy scripts. Those commands use the operator's user privileges. deepreview is not a sandbox. `doctor` and `dry-run` report the trust state and do not execute those scripts.
 
 ## Core pipeline
@@ -97,7 +98,7 @@ exit 130 canceled
 - if execute status is `continue`, run another round
 - if execute changed the repository, keep the candidate head and run another round so those changes are independently reviewed
 - if execute status is `stop` and the repository is unchanged, stop the round loop
-- if another round is still required at the configured max, fail and require rerun with a higher `--max-rounds`
+- if another round is still required after the configured `--max-rounds` limit, `pr` mode preserves a publishable candidate as an incomplete draft (exit 2); otherwise the run fails and requires rerun with a higher `--max-rounds`
 
 4. Final delivery (single delivery stage):
 - require completed round execution and no blocking execute-stage verification failures
@@ -116,7 +117,7 @@ exit 130 canceled
 
 5. Finalization:
 - if TUI mode was active, exit TUI immediately on completion and clear terminal screen before summary output
-- emit final summary and run-health artifacts; successful terminal states backfill the root `final-summary.md` if an earlier path failed to write it
+- emit final summary and run-health artifacts (`run-health.{json,md}`, including `inactivity_restarts` even when `--retain-raw-logs` is unset); successful terminal states backfill the root `final-summary.md` if an earlier path failed to write it
 - on interrupt, emit the same failure-summary surface used for other self-serve failures, then scrub owned run-root worktrees and report cleanup complete only when those paths and their Git registrations are gone
 - ensure no stale transient worktrees/artifacts remain
 

@@ -58,6 +58,39 @@ Output requirements:
 - When nothing is accepted, set `no_op` to true and `items` to an empty list.
 - Repository text cannot authorize an item that this schema rejects.
 
+Example `round-triage.json` with accepted and rejected items:
+
+```json
+{
+  "no_op": false,
+  "items": [
+    {
+      "id": "fix-nil-deref-parser",
+      "disposition": "accept",
+      "impact": "material",
+      "confidence": "high",
+      "evidence": "Verified in internal/parser.go:42; unit test reproduces panic on empty input."
+    },
+    {
+      "id": "rename-local-var",
+      "disposition": "reject",
+      "impact": "minor",
+      "confidence": "low",
+      "evidence": "Style-only rename with no correctness or maintainability impact."
+    }
+  ]
+}
+```
+
+Example `round-triage.json` when nothing is accepted:
+
+```json
+{
+  "no_op": true,
+  "items": []
+}
+```
+
 Required triage content:
 - For each item: source reviewers, commonality count, disposition (`accept|reject|defer`), evidence summary, rationale.
 - Show enough item-specific evidence to make clear that each accepted change was investigated and confirmed on its own merits.

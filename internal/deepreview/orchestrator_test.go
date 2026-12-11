@@ -2777,3 +2777,442 @@ func TestSummarizeReviewVerdictCountsMaterialFindings(t *testing.T) {
 		t.Fatalf("expected 0 material findings listed, got:\n%s", emptyGot)
 	}
 }
+
+func TestPromptTemplatesMatchOrchestratorVariableContracts(t *testing.T) {
+	reviewVars := map[string]string{
+		"REPO_SLUG":          "owner/repo",
+		"SOURCE_BRANCH":      "feature/test",
+		"DEFAULT_BRANCH":     "main",
+		"WORKER_ID":          "1",
+		"CONCURRENCY":        "4",
+		"WORKTREE_PATH":      "/tmp/worktree",
+		"OUTPUT_REVIEW_PATH": "/tmp/worktree/.deepreview/artifacts/review-01.md",
+		"WORKER_NOTES_PATH":  "/tmp/worktree/.deepreview/artifacts/notes-01.md",
+		"REVIEW_MODE_LABEL":  "source-branch change review",
+		"REVIEW_MODE_NOTE":   "review note",
+		"REVIEW_PROCESS_1":   "step 1",
+	}
+	executeVars := map[string]string{
+		"REPO_SLUG":               "owner/repo",
+		"SOURCE_BRANCH":           "feature/test",
+		"DEFAULT_BRANCH":          "main",
+		"ROUND_NUMBER":            "1",
+		"MAX_ROUNDS":              "5",
+		"WORKTREE_PATH":           "/tmp/worktree",
+		"REVIEW_REPORT_PATHS":     "- /tmp/worktree/.deepreview/review-inputs/review-01.md",
+		"REVIEW_INPUT_MANIFEST":   "- `review-01.md`\n  - material findings listed: 0",
+		"ROUND_TRIAGE_PATH":       "/tmp/worktree/.deepreview/artifacts/round-triage.md",
+		"ROUND_TRIAGE_JSON_PATH":  "/tmp/worktree/.deepreview/artifacts/round-triage.json",
+		"ROUND_PLAN_PATH":         "/tmp/worktree/.deepreview/artifacts/round-plan.md",
+		"ROUND_VERIFICATION_PATH": "/tmp/worktree/.deepreview/artifacts/round-verification.md",
+		"ROUND_STATUS_PATH":       "/tmp/worktree/.deepreview/artifacts/round-status.json",
+		"ROUND_SUMMARY_PATH":      "/tmp/worktree/.deepreview/artifacts/round-summary.md",
+	}
+	deliveryVars := map[string]string{
+		"REPO_SLUG":           "owner/repo",
+		"SOURCE_BRANCH":       "feature/test",
+		"DEFAULT_BRANCH":      "main",
+		"CANDIDATE_BRANCH":    "deepreview/candidate/feature-test/run-1",
+		"DELIVERY_BRANCH":     "deepreview/feature-test/run-1",
+		"MODE":                ModePR,
+		"RUN_ID":              "run-1",
+		"WORKTREE_PATH":       "/tmp/worktree",
+		"RUN_ROOT":            "/tmp/runs/run-1",
+		"ROUND_SUMMARY_PATHS": "- /tmp/runs/run-1/round-01/round-summary.md",
+		"CHANGED_FILES":       "- README.md",
+		"OUTPUT_RESULT_PATH":  "/tmp/worktree/.deepreview/artifacts/delivery-result.json",
+	}
+
+	templates := []struct {
+		rel      string
+		vars     map[string]string
+		mustHave []string
+	}{
+		{
+			rel:      "review/independent-review.md",
+			vars:     reviewVars,
+			mustHave: []string{"{{OUTPUT_REVIEW_PATH}}", "{{WORKTREE_PATH}}"},
+		},
+		{
+			rel:      "execute/01-triage-plan.md",
+			vars:     executeVars,
+			mustHave: []string{"{{ROUND_TRIAGE_JSON_PATH}}", `"no_op"`, `"disposition"`, `"impact"`, `"confidence"`, `"evidence"`},
+		},
+		{
+			rel:      "execute/02-implement-verify-finalize.md",
+			vars:     executeVars,
+			mustHave: []string{"{{ROUND_TRIAGE_JSON_PATH}}", "{{ROUND_STATUS_PATH}}", "{{ROUND_SUMMARY_PATH}}"},
+		},
+		{
+			rel:      "delivery/01-deliver.md",
+			vars:     deliveryVars,
+			mustHave: []string{"{{OUTPUT_RESULT_PATH}}", "{{CANDIDATE_BRANCH}}"},
+		},
+	}
+
+	for _, tc := range templates {
+		raw, err := promptpack.Files.ReadFile(tc.rel)
+		if err != nil {
+			t.Fatalf("read embedded template %s: %v", tc.rel, err)
+		}
+		text := string(raw)
+		for _, want := range tc.mustHave {
+			if !strings.Contains(text, want) {
+				t.Fatalf("template %s missing expected token %q", tc.rel, want)
+			}
+		}
+		for _, match := range templateVarRe.FindAllStringSubmatch(text, -1) {
+			key := match[1]
+			if _, ok := tc.vars[key]; !ok {
+				t.Fatalf("template %s references undeclared orchestrator key {{%s}}", tc.rel, key)
+			}
+		}
+		rendered, err := RenderTemplate(text, tc.vars)
+		if err != nil {
+			t.Fatalf("RenderTemplate(%s) failed: %v", tc.rel, err)
+		}
+		if leftovers := templateVarRe.FindAllString(rendered, -1); len(leftovers) > 0 {
+			t.Fatalf("template %s has unresolved placeholders after render: %v", tc.rel, leftovers)
+		}
+	}
+}
+
+func setupInProcessRemoteAndWorkRepo(t *testing.T, sourceBranch string) (remotePath, workPath string) {
+	t.Helper()
+	td := t.TempDir()
+	remote := filepath.Join(td, "remote.git")
+	work := filepath.Join(td, "work")
+	runGitTest(t, td, "init", "--bare", remote)
+	runGitTest(t, td, "clone", remote, work)
+	runGitTest(t, td, "-C", work, "config", "user.name", "Test User")
+	runGitTest(t, td, "-C", work, "config", "user.email", testPlaceholderEmail("test"))
+	runGitTest(t, td, "-C", work, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, td, "-C", work, "add", "README.md")
+	runGitTest(t, td, "-C", work, "commit", "-m", "initial commit")
+	runGitTest(t, td, "-C", work, "push", "-u", "origin", "main")
+	runGitTest(t, td, "--git-dir", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+	if sourceBranch != "main" {
+		runGitTest(t, td, "-C", work, "checkout", "-b", sourceBranch)
+		if err := os.WriteFile(filepath.Join(work, "feature.txt"), []byte("feature\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, td, "-C", work, "add", "feature.txt")
+		runGitTest(t, td, "-C", work, "commit", "-m", "feature commit")
+		runGitTest(t, td, "-C", work, "push", "-u", "origin", sourceBranch)
+	}
+	return remote, work
+}
+
+func TestOrchestratorRunInProcessPRAndYoloUnderRace(t *testing.T) {
+	fakeCodex, fakeGH, fakeDir := cachedFakeBinaries(t)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+
+	t.Run("pr_mode_completes_two_rounds_and_creates_pr", func(t *testing.T) {
+		remote, work := setupInProcessRemoteAndWorkRepo(t, "feature/test")
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+		t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+		t.Setenv("FAKE_CODEX_SKIP_CODE_CHANGE_ROUNDS", "2")
+		t.Setenv("FAKE_CODEX_DECISION_SEQUENCE", "stop,stop")
+
+		state := NewSharedProgressState()
+		cfg := ReviewConfig{
+			Repo:               work,
+			SourceBranch:       "feature/test",
+			Concurrency:        2,
+			MaxRounds:          3,
+			Mode:               ModeYolo,
+			WorkspaceRoot:      t.TempDir(),
+			RunID:              "20260401T120000Z-inproc-pr",
+			CodexBin:           fakeCodex,
+			GitBin:             gitPath,
+			GhBin:              fakeGH,
+			CodexTimeout:       30 * time.Second,
+			ReviewInactivity:   30 * time.Second,
+			ReviewActivityPoll: 100 * time.Millisecond,
+			TrustRepo:          true,
+			CommitIdentity:     CommitIdentity{Name: "Test User", Email: testPlaceholderEmail("test")},
+		}
+		o, err := NewOrchestrator(cfg, NewTUIProgressReporter(state))
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		o.config.Mode = ModePR
+		o.repoIdentity = RepoIdentity{
+			SourceType:  RepoSourceGitHub,
+			Owner:       "owner",
+			Name:        "repo",
+			CloneSource: remote,
+		}
+		if err := o.Run(); err != nil {
+			t.Fatalf("in-process PR Run failed: %v", err)
+		}
+		delivery := o.LastDelivery()
+		if delivery == nil || delivery.Publication != publicationPRCreated || delivery.PRURL == "" {
+			t.Fatalf("expected created PR delivery, got %+v", delivery)
+		}
+		if _, err := os.Stat(filepath.Join(o.RunRoot(), "final-summary.md")); err != nil {
+			t.Fatalf("expected final-summary.md: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(o.RunRoot(), runHealthJSONName)); err != nil {
+			t.Fatalf("expected run-health.json: %v", err)
+		}
+	})
+
+	t.Run("yolo_mode_completes_two_rounds_and_pushes_source_branch", func(t *testing.T) {
+		remote, work := setupInProcessRemoteAndWorkRepo(t, "feature/test")
+		beforeRemoteSHA := runGitTest(t, remote, "--git-dir", remote, "rev-parse", "refs/heads/feature/test")
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+		t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+		t.Setenv("FAKE_CODEX_SKIP_CODE_CHANGE_ROUNDS", "2")
+		t.Setenv("FAKE_CODEX_DECISION_SEQUENCE", "stop,stop")
+
+		cfg := ReviewConfig{
+			Repo:               work,
+			SourceBranch:       "feature/test",
+			Concurrency:        2,
+			MaxRounds:          3,
+			Mode:               ModeYolo,
+			WorkspaceRoot:      t.TempDir(),
+			RunID:              "20260401T120001Z-inproc-yolo",
+			CodexBin:           fakeCodex,
+			GitBin:             gitPath,
+			GhBin:              fakeGH,
+			CodexTimeout:       30 * time.Second,
+			ReviewInactivity:   30 * time.Second,
+			ReviewActivityPoll: 100 * time.Millisecond,
+			TrustRepo:          true,
+			CommitIdentity:     CommitIdentity{Name: "Test User", Email: testPlaceholderEmail("test")},
+		}
+		o, err := NewOrchestrator(cfg, &NullProgressReporter{})
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		if err := o.Run(); err != nil {
+			t.Fatalf("in-process YOLO Run failed: %v", err)
+		}
+		afterRemoteSHA := runGitTest(t, remote, "--git-dir", remote, "rev-parse", "refs/heads/feature/test")
+		if afterRemoteSHA == beforeRemoteSHA {
+			t.Fatalf("expected yolo push to advance remote source branch, still %s", afterRemoteSHA)
+		}
+		delivery := o.LastDelivery()
+		if delivery == nil || delivery.Publication != publicationPushed {
+			t.Fatalf("expected pushed yolo delivery, got %+v", delivery)
+		}
+	})
+}
+
+func TestOrchestratorRunInProcessWorkerRetryAndPartialFailureUnderRace(t *testing.T) {
+	fakeCodex, fakeGH, fakeDir := cachedFakeBinaries(t)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+
+	t.Run("worker_inactivity_retry_succeeds_and_records_restart", func(t *testing.T) {
+		_, work := setupInProcessRemoteAndWorkRepo(t, "feature/test")
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+		t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+		t.Setenv("FAKE_CODEX_MARKER_ROOT", t.TempDir())
+		t.Setenv("FAKE_CODEX_STALL_ONCE_MS_WORKER_1", "2000")
+		t.Setenv("FAKE_CODEX_SKIP_CODE_CHANGE", "1")
+		t.Setenv("FAKE_CODEX_SKIP_ACCEPTED_TRIAGE", "1")
+
+		state := NewSharedProgressState()
+		cfg := ReviewConfig{
+			Repo:               work,
+			SourceBranch:       "feature/test",
+			Concurrency:        2,
+			MaxRounds:          1,
+			Mode:               ModeYolo,
+			WorkspaceRoot:      t.TempDir(),
+			RunID:              "20260401T120002Z-inproc-retry",
+			CodexBin:           fakeCodex,
+			GitBin:             gitPath,
+			GhBin:              fakeGH,
+			CodexTimeout:       15 * time.Second,
+			ReviewInactivity:   300 * time.Millisecond,
+			ReviewActivityPoll: 50 * time.Millisecond,
+			ReviewMaxRestarts:  1,
+			TrustRepo:          true,
+			CommitIdentity:     CommitIdentity{Name: "Test User", Email: testPlaceholderEmail("test")},
+		}
+		o, err := NewOrchestrator(cfg, NewTUIProgressReporter(state))
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		if err := o.Run(); err != nil {
+			t.Fatalf("expected run to recover after worker inactivity restart, got %v", err)
+		}
+		if o.InactivityRestarts() != 1 {
+			t.Fatalf("expected 1 inactivity restart, got %d", o.InactivityRestarts())
+		}
+		if snap := state.Snapshot(); snap.InactivityRestarts != 1 {
+			t.Fatalf("expected TUI snapshot inactivity restarts = 1, got %d", snap.InactivityRestarts)
+		}
+		rawHealth, err := os.ReadFile(filepath.Join(o.RunRoot(), runHealthJSONName))
+		if err != nil {
+			t.Fatalf("read run-health.json: %v", err)
+		}
+		var report runHealthReport
+		if err := json.Unmarshal(rawHealth, &report); err != nil {
+			t.Fatalf("parse run-health.json: %v", err)
+		}
+		if report.InactivityRestarts != 1 {
+			t.Fatalf("expected run-health.json inactivity_restarts=1, got %d", report.InactivityRestarts)
+		}
+	})
+
+	t.Run("partial_worker_failure_fails_run_without_execute", func(t *testing.T) {
+		_, work := setupInProcessRemoteAndWorkRepo(t, "feature/test")
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+		t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+		t.Setenv("FAKE_CODEX_SLEEP_MS_WORKER_2", "2000")
+
+		cfg := ReviewConfig{
+			Repo:               work,
+			SourceBranch:       "feature/test",
+			Concurrency:        2,
+			MaxRounds:          1,
+			Mode:               ModeYolo,
+			WorkspaceRoot:      t.TempDir(),
+			RunID:              "20260401T120003Z-inproc-partial",
+			CodexBin:           fakeCodex,
+			GitBin:             gitPath,
+			GhBin:              fakeGH,
+			CodexTimeout:       15 * time.Second,
+			ReviewInactivity:   250 * time.Millisecond,
+			ReviewActivityPoll: 50 * time.Millisecond,
+			ReviewMaxRestarts:  0,
+			TrustRepo:          true,
+			CommitIdentity:     CommitIdentity{Name: "Test User", Email: testPlaceholderEmail("test")},
+		}
+		o, err := NewOrchestrator(cfg, &NullProgressReporter{})
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		err = o.Run()
+		if err == nil || !strings.Contains(err.Error(), "independent review stage failed") {
+			t.Fatalf("expected independent review stage failure on partial worker stall, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(o.RunRoot(), "round-01", "round.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("execute stage should not complete when a review worker fails")
+		}
+	})
+}
+
+type cancelOnReviewStageReporter struct {
+	NullProgressReporter
+	cancelOnce sync.Once
+	cancel     func()
+}
+
+func (r *cancelOnReviewStageReporter) StageStarted(stageName string, _ *int, _ string) {
+	if stageName == "independent review stage" {
+		r.cancelOnce.Do(func() {
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				r.cancel()
+			}()
+		})
+	}
+}
+
+func TestOrchestratorRunInProcessCancelBeforeAndDuringReviewUnderRace(t *testing.T) {
+	fakeCodex, fakeGH, fakeDir := cachedFakeBinaries(t)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve git: %v", err)
+	}
+
+	t.Run("cancel_before_run_aborts_cleanly", func(t *testing.T) {
+		_, work := setupInProcessRemoteAndWorkRepo(t, "feature/test")
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+		t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+
+		cfg := ReviewConfig{
+			Repo:               work,
+			SourceBranch:       "feature/test",
+			Concurrency:        2,
+			MaxRounds:          1,
+			Mode:               ModeYolo,
+			WorkspaceRoot:      t.TempDir(),
+			RunID:              "20260401T120004Z-inproc-cancel-pre",
+			CodexBin:           fakeCodex,
+			GitBin:             gitPath,
+			GhBin:              fakeGH,
+			CodexTimeout:       15 * time.Second,
+			ReviewInactivity:   10 * time.Second,
+			ReviewActivityPoll: 100 * time.Millisecond,
+			TrustRepo:          true,
+			CommitIdentity:     CommitIdentity{Name: "Test User", Email: testPlaceholderEmail("test")},
+		}
+		o, err := NewOrchestrator(cfg, &NullProgressReporter{})
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		restore := setRunCommandContext(ctx)
+		defer restore()
+		o.commandCtx = ctx
+		err = o.Run()
+		if !isInterruptError(err) {
+			t.Fatalf("expected interrupt error for pre-canceled run, got %v", err)
+		}
+	})
+
+	t.Run("cancel_during_review_terminates_workers_and_cleans_worktrees", func(t *testing.T) {
+		_, work := setupInProcessRemoteAndWorkRepo(t, "feature/test")
+		t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+		t.Setenv("DEEPREVIEW_PROMPTS_ROOT", "")
+		t.Setenv("FAKE_CODEX_SLEEP_MS", "5000")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		restore := setRunCommandContext(ctx)
+		defer restore()
+
+		cfg := ReviewConfig{
+			Repo:               work,
+			SourceBranch:       "feature/test",
+			Concurrency:        2,
+			MaxRounds:          1,
+			Mode:               ModeYolo,
+			WorkspaceRoot:      t.TempDir(),
+			RunID:              "20260401T120005Z-inproc-cancel-mid",
+			CodexBin:           fakeCodex,
+			GitBin:             gitPath,
+			GhBin:              fakeGH,
+			CodexTimeout:       15 * time.Second,
+			ReviewInactivity:   10 * time.Second,
+			ReviewActivityPoll: 100 * time.Millisecond,
+			TrustRepo:          true,
+			CommitIdentity:     CommitIdentity{Name: "Test User", Email: testPlaceholderEmail("test")},
+		}
+		reporter := &cancelOnReviewStageReporter{cancel: cancel}
+		o, err := NewOrchestrator(cfg, reporter)
+		if err != nil {
+			t.Fatalf("NewOrchestrator failed: %v", err)
+		}
+		o.commandCtx = ctx
+
+		start := time.Now()
+		err = o.Run()
+		elapsed := time.Since(start)
+		if !isInterruptError(err) {
+			t.Fatalf("expected interrupt error when canceled during review, got %v", err)
+		}
+		if elapsed > 8*time.Second {
+			t.Fatalf("expected prompt cancellation, took %s", elapsed)
+		}
+		if leftover := worktreeDirsUnder(o.RunRoot()); len(leftover) != 0 {
+			t.Fatalf("expected review worktrees cleaned up after cancellation, found %v", leftover)
+		}
+	})
+}

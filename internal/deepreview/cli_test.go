@@ -395,11 +395,18 @@ func TestReviewHelpTextIncludesDefaultsAndTroubleshooting(t *testing.T) {
 		"--mode <pr|yolo>      (default: pr)",
 		"PR mode requires a GitHub-backed remote",
 		"DEEPREVIEW_WORKSPACE_ROOT",
+		"DEEPREVIEW_PROMPTS_ROOT",
 		"DEEPREVIEW_CALLER_CWD",
 		"DEEPREVIEW_REQUIRE_MULTICODEX",
 		"DEEPREVIEW_REVIEW_INACTIVITY_SECONDS",
 		"DEEPREVIEW_REVIEW_ACTIVITY_POLL_SECONDS",
 		"DEEPREVIEW_REVIEW_MAX_RESTARTS",
+		"Exit codes:",
+		"0   complete or no-change",
+		"2   incomplete",
+		"1   failed",
+		"130 canceled by user interrupt",
+		"preserves a publishable candidate as an incomplete draft (exit 2)",
 		"If <repo> is omitted:",
 		"Troubleshooting:",
 		"press Ctrl+C once",
@@ -411,6 +418,9 @@ func TestReviewHelpTextIncludesDefaultsAndTroubleshooting(t *testing.T) {
 		if !strings.Contains(help, want) {
 			t.Fatalf("review help missing %q", want)
 		}
+	}
+	if strings.Contains(help, "\tEnvironment overrides:") {
+		t.Fatalf("review help should not have a stray leading tab before Environment overrides:")
 	}
 }
 

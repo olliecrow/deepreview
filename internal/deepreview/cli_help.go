@@ -91,7 +91,7 @@ Optional flags:
     `+"`continue`"+` always requires another round.
     Repository changes require another review round even when the decision is `+"`stop`"+`.
     A `+"`stop`"+` with no repository changes ends the loop.
-    If another round is still required at max rounds, deepreview fails and asks you to rerun with a higher limit.
+    If another round is still required after max rounds, `+"`pr`"+` mode preserves a publishable candidate as an incomplete draft (exit 2); otherwise deepreview fails and asks you to rerun with a higher limit.
 
   --mode <pr|yolo>      (default: %s)
     Delivery strategy:
@@ -116,9 +116,12 @@ Optional flags:
     Those files can contain source, credentials, and prompts. Delete the run
     directory under runs/ when you no longer need them.
 
-	Environment overrides:
+Environment overrides:
   DEEPREVIEW_WORKSPACE_ROOT   (default: ~/deepreview)
     Root for managed repos + run artifacts.
+
+  DEEPREVIEW_PROMPTS_ROOT     (optional)
+    Directory path that replaces the embedded prompt pack.
 
   DEEPREVIEW_CALLER_CWD       (optional)
     Explicit caller working directory override for repo/branch inference.
@@ -149,6 +152,12 @@ Operational defaults:
   Codex execution uses your normal local Codex config/profile for model, approvals, and network access.
   Codex prompt timeout per prompt: %ds
   Run ID: auto-generated UTC timestamp + random suffix
+
+Exit codes:
+  0   complete or no-change
+  2   incomplete (draft PR may exist; not success)
+  1   failed
+  130 canceled by user interrupt
 
 Examples:
   deepreview review /path/to/repo --source-branch feature/login --trust-repo

@@ -139,17 +139,19 @@ This document defines the canonical runtime and product contract for `deepreview
   - Ctrl+C requests cancellation as an asynchronous UI command. The UI shows CANCELING immediately. If terminal startup fails, or the UI exits while its worker is still running, deepreview cancels that worker and waits up to 30 seconds for it to exit. A worker that has already finished is not canceled again.
   - The timeline keeps the active stage visible, including on a small terminal. It shows the current round out of `--max-rounds` and, during independent review, reviewers completed out of reviewers required. It does not show a percent complete, because later rounds are conditional.
   - before printing the completion summary after a TUI run, deepreview clears the terminal and prints summary text from the top-left cursor position
-  - `--no-tui` force structured text progress logs
+  - `--no-tui` force structured text progress logs (`round=N/M` when max rounds is configured)
+  - TUI shows a `RESTARTS N` warning chip when inactivity restarts occur (`> 0`)
 - worker-activity resilience env knobs (applies to all Codex workers):
   - `DEEPREVIEW_REVIEW_INACTIVITY_SECONDS` default `300` (5 minutes; `0` disables inactivity restarts)
   - `DEEPREVIEW_REVIEW_ACTIVITY_POLL_SECONDS` default `15`
   - `DEEPREVIEW_REVIEW_MAX_RESTARTS` default `1`
 
 Helper command behavior:
-- `doctor` runs non-mutating preflight checks for local tools, auth state, prompt assets, and remote source-branch reachability. It does not create a run directory.
+- `doctor` runs non-mutating preflight checks for local tools, auth state, prompt assets, remote source-branch reachability, local branch readiness, git commit identity approval for public delivery (never echoing private email addresses), and read-only repo+branch run-lock status. It does not create a run directory or lock files.
 - `doctor` validates the actual prompt launcher that deepreview would use (`multicodex exec --help` when routed through multicodex, otherwise `codex exec --help`) and then checks matching auth state (`multicodex status` or `codex login status`).
-- `doctor` and `dry-run` reuse the same repo/branch inference and local-current-branch readiness validation rules as `review`, so they fail early on dirty or unsynchronized local source-branch state when that local context is authoritative.
-- `dry-run` prints resolved run context and stage order without running Codex, mutating git state, or creating a run directory.
+- `doctor` reuses the pre-fetched remote source-branch SHA from its remote reachability check during local branch readiness validation when upstream matches `origin/<source-branch>`, avoiding duplicate `git ls-remote` queries.
+- `doctor` and `dry-run` parse command-specific flag sets with their own help text and reject review-only flags (`--no-tui`, `--retain-raw-logs`), while reusing the same repo/branch inference, strict explicit `--source-branch` validation, and local-current-branch readiness validation rules as `review`.
+- `dry-run` prints resolved run context (including resolved Codex launcher and watchdog settings) and stage order without running Codex, mutating git state, or creating a run directory.
 
 ## Round artifact contract
 - Authoritative round record path: `~/deepreview/runs/<run-id>/round-<round>/round.json`
@@ -181,7 +183,7 @@ Helper command behavior:
 ## Artifact contract
 Each run must produce:
 - run metadata and final summary
-- run-health summary artifacts (`run-health.json` and `run-health.md`) that describe canonical artifact coverage plus observational stderr/log noise metrics without changing delivery classification
+- run-health summary artifacts (`run-health.json` and `run-health.md`) plus the `## run health` section of `final-summary.md` describe canonical artifact coverage, `inactivity_restarts` (even when `--retain-raw-logs` is false), and observational stderr/log noise metrics without changing delivery classification
 - per-round review/execute logs while active
 - `review-<worker-id>.md` independent review outputs for each active round
 - per-round execute outputs (triage decisions, change plan, verification report, round summary, round status flag, authoritative round record)
@@ -246,7 +248,7 @@ PR bodies should include these sections in the final generated output:
   - `01-triage-plan.md`
   - `02-implement-verify-finalize.md`
 - Execute queue prompts must run sequentially in one Codex chat context for the round.
-- Execute prompts must receive review artifact paths plus a compact manifest in prompt context.
+- Execute prompts must receive review artifact paths plus a compact manifest (including each report's verdict lines and `material findings listed: <N>` count) in prompt context.
 - Prompt rendering must support deterministic template variables (for example `{{ROUND_NUMBER}}`) for repo/branch metadata, worktree paths, round metadata, artifact paths, and commit message templates.
 - Any unresolved template variable at render time fails the run immediately.
 
