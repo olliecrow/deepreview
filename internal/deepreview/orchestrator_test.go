@@ -2648,7 +2648,7 @@ case "$prompt" in
     fi
     printf '{"type":"thread.started","thread_id":"thread-review"}\n'
     ;;
-  *"round-triage.json"*)
+  *"prompt 1 of 2"*)
     mkdir -p .deepreview/artifacts
     printf '# triage\n' > .deepreview/artifacts/round-triage.md
     if grep -q "updated content" README.md; then
@@ -2659,7 +2659,7 @@ case "$prompt" in
     printf '# plan\n' > .deepreview/artifacts/round-plan.md
     printf '{"type":"thread.started","thread_id":"thread-exec"}\n'
     ;;
-  *"round-status.json"*)
+  *"prompt 2 of 2"*)
     if ! grep -q "updated content" README.md; then
       printf 'updated content\n' > README.md
       git add README.md
